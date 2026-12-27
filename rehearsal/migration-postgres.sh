@@ -51,10 +51,7 @@ log_phase start 0
 run_as_pg postgres -D "$PGDATA" -h 127.0.0.1 -p "$PGPORT" -k "$PGDATA" -c fsync=off -c synchronous_commit=off -c full_page_writes=off >>"$SMR_PG_LOG" 2>&1 &
 daemon=$!
 
-cleanup() {
-  kill "$daemon" 2>/dev/null || true
-}
-trap cleanup EXIT
+trap 'kill "$daemon" 2>/dev/null || true' EXIT
 trap 'log_phase exit 143; exit 1' HUP INT TERM
 
 attempts=0

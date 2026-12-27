@@ -488,14 +488,6 @@ def build_migration_plan(
   }
 
 
-def _git_run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-  return subprocess.run(
-    ["git", "-C", str(repo), *args],
-    capture_output=True,
-    text=True,
-  )
-
-
 def _read_git_tree(repo: Path, rev: str) -> tuple[list[str], dict[str, str], list[dict[str, str]]]:
   proc = subprocess.run(
     ["git", "-C", str(repo), "ls-tree", "-r", "-z", rev],
@@ -542,15 +534,17 @@ def _make_git_loader(repo: Path, base_blobs: dict[str, str], head_blobs: dict[st
 
 
 def _resolve_git_shas(repo: Path, base_ref: str, head_ref: str) -> tuple[str, str, str]:
-  b = _git_run(repo, "rev-parse", base_ref)
+  def rev_parse(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", *args], capture_output=True, text=True)
+  b = rev_parse(base_ref)
   if b.returncode != 0:
     raise RuntimeError(f"Unable to resolve base revision {base_ref}: {b.stderr.strip()}")
-  h = _git_run(repo, "rev-parse", head_ref)
+  h = rev_parse(head_ref)
   if h.returncode != 0:
     raise RuntimeError(f"Unable to resolve head revision {head_ref}: {h.stderr.strip()}")
   merge_sha = h.stdout.strip()
   # If merge commit, HEAD^2 is the PR head commit; otherwise same as HEAD.
-  p2 = _git_run(repo, "rev-parse", "--verify", f"{head_ref}^2")
+  p2 = rev_parse("--verify", f"{head_ref}^2")
   pr_head_sha = p2.stdout.strip() if p2.returncode == 0 else merge_sha
   return b.stdout.strip(), pr_head_sha, merge_sha
 

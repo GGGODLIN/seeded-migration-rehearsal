@@ -1,0 +1,1 @@
+"""Seeded Migration Rehearsal package."""

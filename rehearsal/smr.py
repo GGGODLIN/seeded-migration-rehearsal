@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,6 +91,9 @@ VERDICT_RANK = {
 }
 
 SQLITE_LINE_RE = re.compile(r"near\s+line\s+(\d+)", re.IGNORECASE)
+PG_ERR_LINE_RE = re.compile(r"psql:[^:\r\n]+:(\d+):\s*ERROR:\s*(?:([0-9A-Z]{5}):\s*)?(.*)")
+PG_ERR_GENERIC_RE = re.compile(r"ERROR:\s*(?:([0-9A-Z]{5}):\s*)?(.*)")
+PG_REWRITE_NOTICE_RE = re.compile(r"SMR_TABLE_REWRITE\s+oid=(\d+)\s+table=([^\s]+)\s+reason=(\d+)")
 DIRECTIVE_INLINE_RE = re.compile(
   r"::(?:error|warning|notice|add-mask|sandbox-summary::|end-sandbox-summary::)[^\r\n]*",
   re.IGNORECASE,
@@ -98,6 +102,13 @@ CHECK_IN_RE = re.compile(
   r"CHECK\s*\(\s*\"?(?P<col>[A-Za-z_][A-Za-z0-9_]*)\"?\s+IN\s*\((?P<vals>[^)]+)\)\s*\)",
   re.IGNORECASE,
 )
+SOURCE_CODE_EXTS = {
+  ".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".rb",
+  ".java", ".kt", ".cs", ".php", ".c", ".cpp", ".h", ".ex", ".exs", ".scala",
+  ".swift", ".clj", ".graphql", ".gql",
+}
+DEADLINE_RESERVE_SEC = 20.0
+DEFAULT_SQL_TIMEOUT_SEC = 30.0
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -1115,6 +1126,155 @@ def _detect_sqlite_pk_data_loss(
   return findings
 
 
+def _parse_deadline_epoch() -> float | None:
+  raw = os.environ.get("CG_DEADLINE", "").strip()
+  if not raw:
+    return None
+  try:
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+  except ValueError:
+    return None
+
+
+def _remaining_budget_sec(deadline_epoch: float | None) -> float | None:
+  if deadline_epoch is None:
+    return None
+  return (deadline_epoch - DEADLINE_RESERVE_SEC) - time.time()
+
+
+def _sql_timeout_sec(deadline_epoch: float | None) -> float:
+  rem = _remaining_budget_sec(deadline_epoch)
+  if rem is None:
+    return DEFAULT_SQL_TIMEOUT_SEC
+  return max(1.0, min(DEFAULT_SQL_TIMEOUT_SEC, rem))
+
+
+def _is_disk_low(work_dir: Path) -> bool:
+  min_free_mib = int(os.environ.get("SMR_MIN_FREE_MIB", "50"))
+  return shutil.disk_usage(work_dir).free < min_free_mib * 1024 * 1024
+
+
+def _sqlite_schema_columns(schema: dict[str, Any]) -> set[tuple[str, str, str]]:
+  cols: set[tuple[str, str, str]] = set()
+  for tname, info in schema.get("tables", {}).items():
+    for c in info.get("columns", []):
+      if c.get("hidden", 0) == 0:
+        cols.add(("main", tname, c["name"]))
+  return cols
+
+
+def _find_pr_column_change_line(
+  pr_up_prepared: list[tuple[dict[str, Any], str, int]],
+  table: str,
+  col: str,
+) -> tuple[str, int]:
+  drop_re = re.compile(
+    rf"\b(?:DROP|RENAME)\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?[\"`]?{re.escape(col)}[\"`]?\b",
+    re.IGNORECASE,
+  )
+  table_re = re.compile(rf"\b{re.escape(table)}\b", re.IGNORECASE)
+  fallback_file = pr_up_prepared[-1][0]["path"] if pr_up_prepared else ""
+  for mig, sql_body, offset in pr_up_prepared:
+    lines = sql_body.splitlines()
+    for idx, line in enumerate(lines, start=1):
+      if drop_re.search(line):
+        # Confirm table name appears in this file or on the same statement window.
+        window = "\n".join(lines[max(0, idx - 4):min(len(lines), idx + 2)])
+        if table_re.search(window) or table_re.search(sql_body):
+          return mig["path"], idx + offset
+  return fallback_file, 1
+
+
+def _scan_rolling_deploy_refs(
+  base_cols: set[tuple[str, str, str]],
+  post_cols: set[tuple[str, str, str]],
+  pr_up_prepared: list[tuple[dict[str, Any], str, int]],
+  base_files: list[str],
+  loader: Callable[[str, str], str | None],
+  root: str,
+  strict: bool,
+) -> list[dict[str, Any]]:
+  """Flag table-qualified base-code candidate references to dropped/renamed columns (Spec Decision #9)."""
+  removed = sorted(base_cols - post_cols)
+  if not removed:
+    return []
+  post_tables = {(s, t) for s, t, _c in post_cols}
+  # Prioritize columns removed from tables that still exist; also include dropped-table columns.
+  targets = [(s, t, c) for s, t, c in removed if (s, t) in post_tables]
+  if not targets:
+    targets = removed
+
+  # Filter safe non-migration source code paths from base_files (symlinks already excluded by _read_git_tree).
+  code_files: list[str] = []
+  for rel in base_files:
+    if not _is_safe_annotation_path(rel):
+      continue
+    parts = [p for p in rel.split("/") if p]
+    if any(seg in IGNORED_SEGMENTS for seg in parts):
+      continue
+    ext = Path(rel).suffix.lower()
+    if ext not in SOURCE_CODE_EXTS:
+      continue
+    code_files.append(rel)
+
+  if not code_files:
+    return []
+
+  patterns: dict[tuple[str, str, str], tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]] = {}
+  for s, t, c in targets:
+    # 1. Explicit table.column (optional quotes/backticks around identifiers).
+    qual_re = re.compile(
+      rf"(?<![A-Za-z0-9_])[\"`]?{re.escape(t)}[\"`]?\s*\.\s*[\"`]?{re.escape(c)}[\"`]?(?![A-Za-z0-9_])",
+      re.IGNORECASE,
+    )
+    # 2. Same-line SQL statement referencing both the specific table and column.
+    sql_tbl_re = re.compile(
+      rf"\b(?:FROM|JOIN|UPDATE|INTO)\s+[\"`]?(?:{re.escape(s)}\.)?{re.escape(t)}[\"`]?(?![A-Za-z0-9_])",
+      re.IGNORECASE,
+    )
+    col_word_re = re.compile(rf"(?<![A-Za-z0-9_.])[\"`]?{re.escape(c)}[\"`]?(?![A-Za-z0-9_])", re.IGNORECASE)
+    patterns[(s, t, c)] = (qual_re, sql_tbl_re, col_word_re)
+
+  hits_by_target: dict[tuple[str, str, str], list[str]] = {}
+  for rel in code_files:
+    text = loader("base", rel)
+    if not text or len(text.encode("utf-8", errors="ignore")) > 512 * 1024:
+      continue
+    for lineno, line in enumerate(text.splitlines(), start=1):
+      stripped = line.lstrip()
+      if stripped.startswith(("#", "//", "--", "/*", "*")):
+        continue
+      for key, (qual_re, sql_tbl_re, col_word_re) in patterns.items():
+        if len(hits_by_target.get(key, [])) >= 5:
+          continue
+        if qual_re.search(line) or (sql_tbl_re.search(line) and col_word_re.search(line)):
+          hits_by_target.setdefault(key, []).append(f"{rel}:{lineno}")
+
+  findings: list[dict[str, Any]] = []
+  for (s, t, c), refs in sorted(hits_by_target.items()):
+    pr_file, pr_line = _find_pr_column_change_line(pr_up_prepared, t, c)
+    refs_str = ", ".join(refs[:3])
+    more = f" (+{len(refs) - 3} more)" if len(refs) > 3 else ""
+    findings.append({
+      "rule": "ROLLING_DEPLOY_CANDIDATE",
+      "severity": "error" if strict else "warning",
+      "blocking": strict,
+      "root": root,
+      "file": pr_file,
+      "line": pr_line,
+      "db_code": "ROLLING_DEPLOY_REF",
+      "scenario": "rolling_deploy",
+      "target": f"{t}.{c}",
+      "message": f"Candidate reference(s) to dropped/renamed column {t}.{c} found in base code ({refs_str}{more}).",
+      "fix": f"Deploy app code stopping reads/writes to {t}.{c} first, then drop/rename the column in a follow-up PR (expand-contract).",
+    })
+  return findings
+
+
 def _suggest_sql_fix(err_msg: str, scenario: str) -> str:
   low = err_msg.lower()
   if "not null" in low:
@@ -1129,10 +1289,12 @@ def _suggest_sql_fix(err_msg: str, scenario: str) -> str:
 def _rehearse_sqlite_chain(
   chain: dict[str, Any],
   loader: Callable[[str, str], str | None],
+  base_files: list[str],
   work_dir: Path,
   log_dir: Path,
   start_ts: float,
   strict: bool,
+  deadline_epoch: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   root = chain["root"]
   findings: list[dict[str, Any]] = []
@@ -1177,20 +1339,37 @@ def _rehearse_sqlite_chain(
       "skipped_checks": skipped_checks,
     }, findings)
 
-  # Disk pre-check on /var/tmp.
-  min_free_mib = int(os.environ.get("SMR_MIN_FREE_MIB", "50"))
-  if shutil.disk_usage(work_dir).free < min_free_mib * 1024 * 1024:
+  # Deadline & disk pre-checks on /var/tmp (never mask existing blocking findings like collisions).
+  rem_budget = _remaining_budget_sec(deadline_epoch)
+  if rem_budget is not None and rem_budget <= 0:
     return ({
       "root": root,
       "engine": "sqlite",
-      "verdict": "SKIP_BASE_SQL",
+      "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
       "base_applied": 0,
       "base_expected": len(base_up),
       "pr_applied": 0,
       "pr_expected": len(pr_up),
-      "first_failed_file": "",
-      "line": 0,
-      "db_code": "DISK_LOW",
+      "first_failed_file": findings[0]["file"] if findings else "",
+      "line": findings[0]["line"] if findings else 0,
+      "db_code": findings[0]["db_code"] if findings else "DEADLINE_CUTOFF",
+      "scenarios": {},
+      "up_down": {"status": "NOT_APPLICABLE"},
+      "skipped_checks": ["DEADLINE_CUTOFF"],
+    }, findings)
+
+  if _is_disk_low(work_dir):
+    return ({
+      "root": root,
+      "engine": "sqlite",
+      "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
+      "base_applied": 0,
+      "base_expected": len(base_up),
+      "pr_applied": 0,
+      "pr_expected": len(pr_up),
+      "first_failed_file": findings[0]["file"] if findings else "",
+      "line": findings[0]["line"] if findings else 0,
+      "db_code": findings[0]["db_code"] if findings else "DISK_LOW",
       "scenarios": {},
       "up_down": {"status": "NOT_APPLICABLE"},
       "skipped_checks": ["DISK_LOW"],
@@ -1202,6 +1381,23 @@ def _rehearse_sqlite_chain(
   base_applied = 0
   try:
     for mig in base_up:
+      rem_step = _remaining_budget_sec(deadline_epoch)
+      if rem_step is not None and rem_step <= 0:
+        return ({
+          "root": root,
+          "engine": "sqlite",
+          "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
+          "base_applied": base_applied,
+          "base_expected": len(base_up),
+          "pr_applied": 0,
+          "pr_expected": len(pr_up),
+          "first_failed_file": findings[0]["file"] if findings else mig["path"],
+          "line": findings[0]["line"] if findings else 0,
+          "db_code": findings[0]["db_code"] if findings else "DEADLINE_CUTOFF",
+          "scenarios": {},
+          "up_down": {"status": "NOT_APPLICABLE"},
+          "skipped_checks": ["DEADLINE_CUTOFF"],
+        }, findings)
       raw_sql = loader("base", mig["path"]) or ""
       sliced_sql, offset = slice_migration_section(raw_sql, "up")
       if sliced_sql is None:
@@ -1210,6 +1406,7 @@ def _rehearse_sqlite_chain(
       res = _run_sqlite_cli(
         base_db, sliced_sql, line_offset=offset, log_dir=log_dir,
         case_name="base", phase_name="base_replay", rel_path=mig["path"], start_ts=start_ts,
+        timeout_sec=_sql_timeout_sec(deadline_epoch),
       )
       if not res["ok"]:
         findings.append({
@@ -1228,7 +1425,7 @@ def _rehearse_sqlite_chain(
         return ({
           "root": root,
           "engine": "sqlite",
-          "verdict": "SKIP_BASE_SQL",
+          "verdict": "FAIL_PR_SQL" if any(f.get("blocking") for f in findings) else "SKIP_BASE_SQL",
           "base_applied": base_applied,
           "base_expected": len(base_up),
           "pr_applied": 0,
@@ -1276,7 +1473,7 @@ def _rehearse_sqlite_chain(
         applied += 1
       return True, applied, None, None
 
-    # 3. Scenario: empty.
+    # 3. Scenario: empty + rolling-deploy column diff scan.
     work_empty = chain_dir / "work_empty.sqlite"
     _clone_sqlite(base_db, work_empty)
     try:
@@ -1284,6 +1481,21 @@ def _rehearse_sqlite_chain(
       if ok_e:
         scenarios["empty"] = {"status": "PASS", "applied": app_e}
         pr_applied_count = max(pr_applied_count, app_e)
+        conn_post_e = sqlite3.connect(f"file:{work_empty}?mode=ro", uri=True)
+        try:
+          post_empty_schema = _inspect_sqlite_schema(conn_post_e)
+        finally:
+          conn_post_e.close()
+        rd_findings = _scan_rolling_deploy_refs(
+          _sqlite_schema_columns(base_schema),
+          _sqlite_schema_columns(post_empty_schema),
+          pr_up_prepared,
+          base_files,
+          loader,
+          root,
+          strict,
+        )
+        findings.extend(rd_findings)
       else:
         assert fail_mig_e is not None and fail_res_e is not None
         scenarios["empty"] = {"status": "FAIL", "file": fail_mig_e["path"], "line": fail_res_e["line"], "error": fail_res_e["error"]}
@@ -1560,6 +1772,1045 @@ def _rehearse_sqlite_chain(
     }, findings)
   finally:
     shutil.rmtree(chain_dir, ignore_errors=True)
+
+
+def _pg_conn_params() -> dict[str, str]:
+  return {
+    "bin": os.environ.get("SMR_PSQL_BIN", "psql"),
+    "host": os.environ.get("PGHOST", "127.0.0.1"),
+    "port": os.environ.get("PGPORT", "5432"),
+    "user": os.environ.get("PGUSER", "postgres"),
+  }
+
+
+def _run_psql(
+  *,  # noqa: D400
+  dbname: str,
+  sql_text: str | None = None,
+  sql_command: str | None = None,
+  tuples_only: bool = False,
+  line_offset: int = 0,
+  log_dir: Path,
+  case_name: str,
+  phase_name: str,
+  rel_path: str,
+  start_ts: float,
+  timeout_sec: float = DEFAULT_SQL_TIMEOUT_SEC,
+) -> dict[str, Any]:
+  """Invoke psql with -X, ON_ERROR_STOP=1, VERBOSITY=verbose, and NEVER -1 (PG 18 contract)."""
+  cfg = _pg_conn_params()
+  sql_file: Path | None = None
+  raw_log = log_dir / f"pg_{case_name}_{phase_name}_{time.time_ns()}.log"
+  cmd = [
+    cfg["bin"], "-X",
+    "-h", cfg["host"],
+    "-p", cfg["port"],
+    "-U", cfg["user"],
+    "-d", dbname,
+    "-v", "ON_ERROR_STOP=1",
+    "-v", "VERBOSITY=verbose",
+  ]
+  if tuples_only:
+    cmd.extend(["-t", "-A"])
+  if sql_text is not None:
+    sql_file = log_dir / f"pg_sql_{case_name}_{phase_name}_{time.time_ns()}.sql"
+    sql_file.write_text(sql_text.lstrip("\ufeff"), encoding="utf-8")
+    cmd.extend(["-f", str(sql_file)])
+  elif sql_command is not None:
+    cmd.extend(["-c", sql_command])
+
+  _emit_phase(
+    "BEGIN",
+    engine="postgres",
+    case=case_name,
+    phase=phase_name,
+    file=_sanitize_path_display(rel_path, 120),
+    elapsed_ms=int((time.monotonic() - start_ts) * 1000),
+  )
+  try:
+    proc = subprocess.run(
+      cmd,
+      capture_output=True,
+      timeout=max(1.0, timeout_sec),
+    )
+    stdout_txt = proc.stdout.decode("utf-8", errors="replace")
+    stderr_txt = proc.stderr.decode("utf-8", errors="replace")
+    raw_log.write_text(f"STDOUT:\n{stdout_txt}\nSTDERR:\n{stderr_txt}\n", encoding="utf-8")
+
+    # Parse table_rewrite notices emitted by native PG 18 event trigger.
+    rewrites: list[dict[str, Any]] = []
+    for m_rw in PG_REWRITE_NOTICE_RE.finditer(stderr_txt + "\n" + stdout_txt):
+      rewrites.append({
+        "oid": m_rw.group(1),
+        "table": m_rw.group(2),
+        "reason": int(m_rw.group(3)),
+      })
+
+    err_line = 0
+    sqlstate = ""
+    err_msg = ""
+    m_line = PG_ERR_LINE_RE.search(stderr_txt)
+    if m_line:
+      err_line = int(m_line.group(1)) + line_offset
+      sqlstate = m_line.group(2) or ""
+      err_msg = _sanitize_text(m_line.group(3))
+    else:
+      m_gen = PG_ERR_GENERIC_RE.search(stderr_txt)
+      if m_gen:
+        sqlstate = m_gen.group(1) or ""
+        err_msg = _sanitize_text(m_gen.group(2))
+      else:
+        for ln in stderr_txt.splitlines():
+          if ln.strip():
+            err_msg = _sanitize_text(ln)
+            break
+
+    service_error = proc.returncode == 2
+    if proc.returncode == 0:
+      db_code = "OK"
+    elif service_error:
+      db_code = "PG_CONN_ERROR"
+    else:
+      db_code = sqlstate or "PG_SQL_ERROR"
+
+    _emit_phase(
+      "END",
+      rc=proc.returncode,
+      db_code=db_code,
+      line=err_line,
+      reason=(err_msg[:120] if err_msg else "ok"),
+    )
+    return {
+      "ok": proc.returncode == 0,
+      "rc": proc.returncode,
+      "service_error": service_error,
+      "line": err_line,
+      "db_code": db_code,
+      "error": err_msg,
+      "stdout": stdout_txt,
+      "rewrites": rewrites,
+      "raw_log": str(raw_log),
+    }
+  except subprocess.TimeoutExpired:
+    _emit_phase("END", rc=124, db_code="TIMEOUT", line=0, reason="sql_timeout")
+    return {
+      "ok": False,
+      "rc": 124,
+      "service_error": False,
+      "line": 0,
+      "db_code": "TIMEOUT",
+      "error": "PostgreSQL execution timed out",
+      "stdout": "",
+      "rewrites": [],
+      "raw_log": str(raw_log),
+    }
+  except FileNotFoundError:
+    _emit_phase("END", rc=127, db_code="PG_BIN_MISSING", line=0, reason="psql_not_found")
+    return {
+      "ok": False,
+      "rc": 127,
+      "service_error": True,
+      "line": 0,
+      "db_code": "PG_BIN_MISSING",
+      "error": "psql client executable not found",
+      "stdout": "",
+      "rewrites": [],
+      "raw_log": str(raw_log),
+    }
+  finally:
+    if sql_file and sql_file.exists():
+      sql_file.unlink()
+
+
+PG_SCHEMA_QUERY_SQL = r"""/* SMR_PG_SCHEMA_QUERY */
+WITH user_tables AS (
+  SELECT c.oid, n.nspname AS schema_name, c.relname AS table_name, c.relfilenode
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p')
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg_toast%'
+    AND n.nspname NOT LIKE 'pg_temp%'
+),
+col_rows AS (
+  SELECT
+    t.oid,
+    t.schema_name,
+    t.table_name,
+    a.attnum,
+    a.attname AS col_name,
+    format_type(a.atttypid, a.atttypmod) AS col_type,
+    a.attnotnull AS notnull,
+    pg_get_expr(ad.adbin, ad.adrelid) AS dflt,
+    CASE WHEN a.attgenerated <> '' THEN 1 ELSE 0 END AS hidden,
+    COALESCE((
+      SELECT array_position(con.conkey, a.attnum)
+      FROM pg_constraint con
+      WHERE con.conrelid = t.oid AND con.contype = 'p'
+      LIMIT 1
+    ), 0) AS pk,
+    EXISTS (
+      SELECT 1 FROM pg_index ix
+      WHERE ix.indrelid = t.oid AND ix.indisunique AND ix.indnatts = 1 AND ix.indkey[0] = a.attnum
+    ) AS is_unique
+  FROM user_tables t
+  JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
+  LEFT JOIN pg_attrdef ad ON ad.adrelid = t.oid AND ad.adnum = a.attnum
+),
+fk_rows AS (
+  SELECT
+    t.oid,
+    con.oid AS con_oid,
+    rn.nspname || '.' || rc.relname AS ref_table,
+    (SELECT json_agg(fa.attname ORDER BY ord) FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+     JOIN pg_attribute fa ON fa.attrelid = con.conrelid AND fa.attnum = u.attnum) AS from_cols,
+    (SELECT json_agg(ta.attname ORDER BY ord) FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord)
+     JOIN pg_attribute ta ON ta.attrelid = con.confrelid AND ta.attnum = u.attnum) AS to_cols
+  FROM user_tables t
+  JOIN pg_constraint con ON con.conrelid = t.oid AND con.contype = 'f'
+  JOIN pg_class rc ON rc.oid = con.confrelid
+  JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+)
+SELECT json_build_object(
+  'tables', COALESCE((
+    SELECT json_object_agg(
+      t.schema_name || '.' || t.table_name,
+      json_build_object(
+        'schema', t.schema_name,
+        'table', t.table_name,
+        'columns', COALESCE((
+          SELECT json_agg(json_build_object(
+            'name', c.col_name, 'type', c.col_type, 'notnull', c.notnull,
+            'default', c.dflt, 'pk', c.pk, 'hidden', c.hidden, 'is_unique', c.is_unique
+          ) ORDER BY c.attnum)
+          FROM col_rows c WHERE c.oid = t.oid
+        ), '[]'::json),
+        'fks', COALESCE((
+          SELECT json_agg(json_build_object(
+            'ref_table', f.ref_table, 'from_cols', f.from_cols, 'to_cols', f.to_cols
+          ) ORDER BY f.con_oid)
+          FROM fk_rows f WHERE f.oid = t.oid
+        ), '[]'::json),
+        'unique_cols', COALESCE((
+          SELECT json_agg(c.col_name ORDER BY c.attnum)
+          FROM col_rows c WHERE c.oid = t.oid AND (c.is_unique OR c.pk > 0)
+        ), '[]'::json)
+      )
+    )
+    FROM user_tables t
+  ), '{}'::json),
+  'columns', COALESCE((
+    SELECT json_agg(json_build_array(c.schema_name, c.table_name, c.col_name) ORDER BY c.schema_name, c.table_name, c.attnum)
+    FROM col_rows c WHERE c.hidden = 0
+  ), '[]'::json),
+  'relfilenodes', COALESCE((
+    SELECT json_object_agg(t.oid::text, json_build_array(t.schema_name, t.table_name, t.relfilenode))
+    FROM user_tables t
+  ), '{}'::json),
+  'triggers', COALESCE((
+    SELECT json_agg(tg.tgname ORDER BY tg.tgname)
+    FROM pg_trigger tg JOIN user_tables t ON t.oid = tg.tgrelid
+    WHERE NOT tg.tgisinternal
+  ), '[]'::json),
+  'indexes', COALESCE((
+    SELECT json_agg(ic.relname ORDER BY ic.relname)
+    FROM pg_index ix JOIN user_tables t ON t.oid = ix.indrelid JOIN pg_class ic ON ic.oid = ix.indexrelid
+  ), '[]'::json)
+);
+"""
+
+
+PG_EVENT_TRIGGER_SQL = """
+CREATE OR REPLACE FUNCTION _smr_on_table_rewrite()
+RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE NOTICE 'SMR_TABLE_REWRITE oid=% table=% reason=%',
+    pg_event_trigger_table_rewrite_oid(),
+    pg_event_trigger_table_rewrite_oid()::regclass,
+    pg_event_trigger_table_rewrite_reason();
+END;
+$$;
+DROP EVENT TRIGGER IF EXISTS _smr_table_rewrite;
+CREATE EVENT TRIGGER _smr_table_rewrite
+  ON table_rewrite
+  EXECUTE FUNCTION _smr_on_table_rewrite();
+"""
+
+
+def _pg_sql_literal(col: dict[str, Any], row_idx: int, *, duplicate: bool = False) -> str:
+  ctype = (col.get("type") or "").lower()
+  cname = (col.get("name") or "").lower()
+  idx = 1 if duplicate else (row_idx + 1)
+  if ctype.endswith("[]"):
+    return "ARRAY[]::" + ctype
+  if "bool" in ctype:
+    return "TRUE" if (idx % 2 == 1) else "FALSE"
+  if "uuid" in ctype:
+    return f"'00000000-0000-4000-8000-{idx:012d}'::uuid"
+  if "jsonb" in ctype:
+    return f"'{{\"smr\":{idx}}}'::jsonb"
+  if "json" in ctype:
+    return f"'{{\"smr\":{idx}}}'::json"
+  if "bytea" in ctype:
+    return f"'\\x736d72{idx:02x}'::bytea"
+  if "inet" in ctype or "cidr" in ctype:
+    return f"'192.0.2.{min(idx, 250)}'::inet"
+  if "timestamp" in ctype:
+    return f"'2026-01-0{min(idx, 9)} 00:00:0{min(idx, 9)}+00'"
+  if ctype == "date":
+    return f"'2026-01-0{min(idx, 9)}'::date"
+  if ctype.startswith("time"):
+    return f"'00:00:0{min(idx, 9)}'"
+  if any(tok in ctype for tok in ("int", "serial", "numeric", "decimal", "real", "double", "float")):
+    return str(1000 + idx)
+  safe_name = re.sub(r"[^a-z0-9_]", "_", cname)[:24] or "col"
+  if "email" in cname:
+    return f"'smr{idx}@example.invalid'"
+  return f"'smr_{safe_name}_{idx}'"
+
+
+def _pg_build_seed_sql(base_schema: dict[str, Any], mode: str) -> str:
+  """Generate single-round-trip FK-ordered PostgreSQL seeding + readback verification SQL."""
+  tables = base_schema.get("tables") or {}
+  ordered, cyclic = _topo_sort_tables(tables)
+  lines: list[str] = [
+    f"/* SMR_PG_SEED_INSERT {mode} */",
+    "CREATE TEMP TABLE _smr_seed_report (tbl text, status text, reason text, inserted int);",
+  ]
+  for ct in sorted(cyclic):
+    esc = ct.replace("'", "''")
+    lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc}', 'SKIP_SEED', 'FK_CYCLE', 0);")
+
+  for tkey in ordered:
+    info = tables[tkey]
+    schema_name = info.get("schema", "public")
+    table_name = info.get("table", tkey.split(".")[-1])
+    fq = f"{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
+    esc_key = tkey.replace("'", "''")
+    visible_cols = [c for c in info.get("columns", []) if c.get("hidden", 0) == 0]
+    if not visible_cols:
+      lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SKIP_SEED', 'GENERATED_COLUMN', 0);")
+      continue
+    unique_set = set(info.get("unique_cols") or []) | {c["name"] for c in visible_cols if c.get("pk", 0) > 0}
+    fk_from_cols = {fc for fk in info.get("fks", []) for fc in (fk.get("from_cols") or [])}
+    nullable_targets = [
+      c["name"] for c in visible_cols
+      if not c.get("notnull") and c["name"] not in unique_set and c["name"] not in fk_from_cols
+    ]
+    dup_targets = [
+      c["name"] for c in visible_cols
+      if c["name"] not in unique_set and c["name"] not in fk_from_cols
+    ]
+    if mode == "dirty" and not nullable_targets and not dup_targets:
+      lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'NOT_APPLICABLE', 'NO_DIRTY_TARGETS', 0);")
+      continue
+
+    target_rows = 3 if mode == "dirty" else 2
+    col_names = [c["name"] for c in visible_cols]
+    qcols = ", ".join(_quote_ident(c) for c in col_names)
+
+    # Map FK from-columns to parent lookup subqueries when referencing another table.
+    fk_subqueries: dict[str, tuple[str, str]] = {}
+    for fk in info.get("fks", []):
+      ref_t = fk.get("ref_table", "")
+      if ref_t == tkey or ref_t not in tables:
+        continue
+      ref_info = tables[ref_t]
+      ref_fq = f"{_quote_ident(ref_info.get('schema', 'public'))}.{_quote_ident(ref_info.get('table', ref_t))}"
+      for fc, tc in zip(fk.get("from_cols") or [], fk.get("to_cols") or []):
+        fk_subqueries[fc] = (ref_fq, _quote_ident(tc))
+
+    inserts: list[str] = []
+    for r_idx in range(target_rows):
+      vals: list[str] = []
+      for c in visible_cols:
+        cname = c["name"]
+        if cname in fk_subqueries:
+          ref_fq, ref_col = fk_subqueries[cname]
+          vals.append(f"(SELECT {ref_col} FROM {ref_fq} LIMIT 1)")
+        elif mode == "dirty" and r_idx == 0 and cname in nullable_targets:
+          vals.append("NULL")
+        elif mode == "dirty" and r_idx in (1, 2) and cname in dup_targets:
+          vals.append(_pg_sql_literal(c, 0, duplicate=True))
+        else:
+          vals.append(_pg_sql_literal(c, r_idx, duplicate=False))
+      inserts.append(f"INSERT INTO {fq} ({qcols}) VALUES ({', '.join(vals)});")
+
+    dirty_check_sql = ""
+    if mode == "dirty":
+      checks: list[str] = []
+      for nc in nullable_targets[:4]:
+        checks.append(f"EXISTS (SELECT 1 FROM {fq} WHERE {_quote_ident(nc)} IS NULL)")
+      for dc in dup_targets[:4]:
+        checks.append(
+          f"EXISTS (SELECT 1 FROM {fq} WHERE {_quote_ident(dc)} IS NOT NULL GROUP BY {_quote_ident(dc)} HAVING COUNT(*) > 1)"
+        )
+      if checks:
+        dirty_check_sql = (
+          f"IF NOT ({' OR '.join(checks)}) THEN "
+          f"RAISE EXCEPTION 'SMR_DIRTY_READBACK_UNMET'; END IF;"
+        )
+
+    block = (
+      "DO $smr$ DECLARE b_cnt bigint; a_cnt bigint; BEGIN "
+      f"SELECT count(*) INTO b_cnt FROM {fq}; "
+      + " ".join(inserts)
+      + f" SELECT count(*) INTO a_cnt FROM {fq}; "
+      + f"IF (a_cnt - b_cnt) < {target_rows} THEN RAISE EXCEPTION 'SMR_TRIGGER_ROW_MISMATCH'; END IF; "
+      + dirty_check_sql
+      + f" INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SEEDED', 'OK', (a_cnt - b_cnt)::int); "
+      + "EXCEPTION WHEN OTHERS THEN "
+      + f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SKIP_SEED', COALESCE(NULLIF(SQLSTATE,'P0001'), left(SQLERRM, 40)), 0); "
+      + "END $smr$;"
+    )
+    lines.append(block)
+
+  planned = len(tables)
+  lines.append(
+    "SELECT json_build_object("
+    "'status', CASE "
+    "WHEN EXISTS (SELECT 1 FROM _smr_seed_report WHERE status = 'SEEDED') THEN 'SEEDED' "
+    "WHEN NOT EXISTS (SELECT 1 FROM _smr_seed_report WHERE status <> 'NOT_APPLICABLE') THEN 'NOT_APPLICABLE' "
+    "ELSE 'SKIP_SEED' END, "
+    "'tested', (SELECT count(*) FROM _smr_seed_report WHERE status = 'SEEDED'), "
+    f"'planned', {planned}, "
+    "'skipped_tables', COALESCE((SELECT json_object_agg(tbl, reason) FROM _smr_seed_report WHERE status <> 'SEEDED'), '{}'::json), "
+    "'rows', COALESCE((SELECT json_object_agg(tbl, inserted) FROM _smr_seed_report WHERE status = 'SEEDED'), '{}'::json)"
+    ");"
+  )
+  return "\n".join(lines) + "\n"
+
+
+def _pg_normalized_schema_sig(schema: dict[str, Any]) -> dict[str, Any]:
+  tbl_sig = {}
+  for tkey, info in sorted((schema.get("tables") or {}).items()):
+    tbl_sig[tkey] = [
+      (c.get("name"), c.get("type"), bool(c.get("notnull")), int(c.get("pk") or 0), int(c.get("hidden") or 0))
+      for c in info.get("columns", [])
+    ]
+  return {
+    "tables": tbl_sig,
+    "triggers": sorted(schema.get("triggers") or []),
+    "indexes": sorted(schema.get("indexes") or []),
+  }
+
+
+def _rehearse_postgres_chain(
+  chain: dict[str, Any],
+  chain_idx: int,
+  loader: Callable[[str, str], str | None],
+  base_files: list[str],
+  work_dir: Path,
+  log_dir: Path,
+  start_ts: float,
+  strict: bool,
+  deadline_epoch: float | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+  root = chain["root"]
+  findings: list[dict[str, Any]] = []
+  skipped_checks: list[str] = []
+
+  for col in chain["collisions"]:
+    p_list = ", ".join(_sanitize_path_display(p, 80) for p in col["paths"])
+    findings.append({
+      "rule": "VERSION_COLLISION",
+      "severity": "error",
+      "blocking": True,
+      "root": root,
+      "file": col["paths"][-1],
+      "line": 1,
+      "db_code": "VERSION_COLLISION",
+      "scenario": "merge_tree",
+      "target": f"{root}#v{col['version']}",
+      "message": f"Duplicate {col['direction']} migration version {col['version']} in {root}: {p_list}.",
+      "fix": "Renumber one of the colliding migrations so each version is unique within this directory.",
+    })
+
+  base_up = chain["base_up"]
+  pr_up = chain["pr_up"]
+  pr_down = chain["pr_down"]
+
+  if not pr_up:
+    verdict = "FAIL_PR_SQL" if findings else "PASS"
+    return ({
+      "root": root,
+      "engine": "postgres",
+      "verdict": verdict,
+      "base_applied": 0,
+      "base_expected": len(base_up),
+      "pr_applied": 0,
+      "pr_expected": 0,
+      "first_failed_file": findings[0]["file"] if findings else "",
+      "line": findings[0]["line"] if findings else 0,
+      "db_code": findings[0]["db_code"] if findings else "",
+      "scenarios": {},
+      "up_down": {"status": "NOT_APPLICABLE"},
+      "skipped_checks": skipped_checks,
+    }, findings)
+
+  # Deadline & disk pre-checks.
+  rem_budget = _remaining_budget_sec(deadline_epoch)
+  if rem_budget is not None and rem_budget <= 0:
+    return ({
+      "root": root,
+      "engine": "postgres",
+      "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
+      "base_applied": 0,
+      "base_expected": len(base_up),
+      "pr_applied": 0,
+      "pr_expected": len(pr_up),
+      "first_failed_file": findings[0]["file"] if findings else "",
+      "line": findings[0]["line"] if findings else 0,
+      "db_code": findings[0]["db_code"] if findings else "DEADLINE_CUTOFF",
+      "scenarios": {},
+      "up_down": {"status": "NOT_APPLICABLE"},
+      "skipped_checks": ["DEADLINE_CUTOFF"],
+    }, findings)
+
+  if _is_disk_low(work_dir):
+    return ({
+      "root": root,
+      "engine": "postgres",
+      "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
+      "base_applied": 0,
+      "base_expected": len(base_up),
+      "pr_applied": 0,
+      "pr_expected": len(pr_up),
+      "first_failed_file": findings[0]["file"] if findings else "",
+      "line": findings[0]["line"] if findings else 0,
+      "db_code": findings[0]["db_code"] if findings else "DISK_LOW",
+      "scenarios": {},
+      "up_down": {"status": "NOT_APPLICABLE"},
+      "skipped_checks": ["DISK_LOW"],
+    }, findings)
+
+  def service_err_result(err_msg: str, db_code: str, base_applied_n: int = 0) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    findings.append({
+      "rule": "ERROR_SERVICE",
+      "severity": "error",
+      "blocking": True,
+      "root": root,
+      "file": "",
+      "line": 0,
+      "db_code": db_code,
+      "scenario": "service",
+      "target": "migration-postgres",
+      "message": f"PostgreSQL service connection failed ({err_msg}).",
+      "fix": "Check migration-postgres service startup logs in /var/tmp/smr-postgres-service.log.",
+    })
+    return ({
+      "root": root,
+      "engine": "postgres",
+      "verdict": "ERROR_SERVICE",
+      "base_applied": base_applied_n,
+      "base_expected": len(base_up),
+      "pr_applied": 0,
+      "pr_expected": len(pr_up),
+      "first_failed_file": "",
+      "line": 0,
+      "db_code": db_code,
+      "scenarios": {},
+      "up_down": {"status": "NOT_APPLICABLE"},
+      "skipped_checks": skipped_checks,
+    }, findings)
+
+  # 1. Probe PostgreSQL 18 connectivity via maintenance DB `postgres`.
+  probe = _run_psql(
+    dbname="postgres", sql_command="SELECT 1;", tuples_only=True,
+    log_dir=log_dir, case_name="probe", phase_name="service_probe", rel_path=root,
+    start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+  )
+  if not probe["ok"]:
+    return service_err_result(probe["error"], probe["db_code"])
+
+  tag = f"{os.getpid()}_{chain_idx}_{int(time.time()) % 10000}"
+  base_db = f"smr_base_{tag}"
+  created_dbs: list[str] = []
+
+  def drop_db(dbname: str) -> None:
+    _run_psql(
+      dbname="postgres",
+      sql_command=(
+        f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        f"WHERE datname = '{dbname}' AND pid <> pg_backend_pid();"
+      ),
+      tuples_only=True, log_dir=log_dir, case_name="cleanup", phase_name="terminate",
+      rel_path=dbname, start_ts=start_ts, timeout_sec=10.0,
+    )
+    _run_psql(
+      dbname="postgres",
+      sql_command=f'DROP DATABASE IF EXISTS "{dbname}";',
+      tuples_only=True, log_dir=log_dir, case_name="cleanup", phase_name="drop_db",
+      rel_path=dbname, start_ts=start_ts, timeout_sec=10.0,
+    )
+
+  def clone_from_base(work_db: str) -> dict[str, Any]:
+    # Close all connections to base_db before CREATE DATABASE ... TEMPLATE via maintenance DB `postgres`.
+    term = _run_psql(
+      dbname="postgres",
+      sql_command=(
+        f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        f"WHERE datname = '{base_db}' AND pid <> pg_backend_pid();"
+      ),
+      tuples_only=True, log_dir=log_dir, case_name=work_db, phase_name="terminate_base",
+      rel_path=base_db, start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+    )
+    if not term["ok"]:
+      return term
+    res = _run_psql(
+      dbname="postgres",
+      sql_command=f'CREATE DATABASE "{work_db}" TEMPLATE "{base_db}";',
+      tuples_only=True, log_dir=log_dir, case_name=work_db, phase_name="clone_db",
+      rel_path=work_db, start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+    )
+    if res["ok"]:
+      created_dbs.append(work_db)
+    return res
+
+  def query_schema(dbname: str, case_name: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    res = _run_psql(
+      dbname=dbname, sql_command=PG_SCHEMA_QUERY_SQL, tuples_only=True,
+      log_dir=log_dir, case_name=case_name, phase_name="schema_query",
+      rel_path=root, start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+    )
+    if not res["ok"]:
+      return None, res
+    raw_lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
+    try:
+      return json.loads(raw_lines[-1]), res
+    except (IndexError, json.JSONDecodeError):
+      return {"tables": {}, "columns": [], "relfilenodes": {}, "triggers": [], "indexes": []}, res
+
+  base_applied = 0
+  try:
+    # 2. Create base DB and replay base migrations ONCE.
+    mk_base = _run_psql(
+      dbname="postgres", sql_command=f'CREATE DATABASE "{base_db}";', tuples_only=True,
+      log_dir=log_dir, case_name="base", phase_name="create_base_db",
+      rel_path=base_db, start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+    )
+    if not mk_base["ok"]:
+      return service_err_result(mk_base["error"], mk_base["db_code"])
+    created_dbs.append(base_db)
+
+    for mig in base_up:
+      rem_step = _remaining_budget_sec(deadline_epoch)
+      if rem_step is not None and rem_step <= 0:
+        return ({
+          "root": root,
+          "engine": "postgres",
+          "verdict": "FAIL_PR_SQL" if findings else "SKIP_BASE_SQL",
+          "base_applied": base_applied,
+          "base_expected": len(base_up),
+          "pr_applied": 0,
+          "pr_expected": len(pr_up),
+          "first_failed_file": findings[0]["file"] if findings else mig["path"],
+          "line": findings[0]["line"] if findings else 0,
+          "db_code": findings[0]["db_code"] if findings else "DEADLINE_CUTOFF",
+          "scenarios": {},
+          "up_down": {"status": "NOT_APPLICABLE"},
+          "skipped_checks": ["DEADLINE_CUTOFF"],
+        }, findings)
+      raw_sql = loader("base", mig["path"]) or ""
+      sliced_sql, offset = slice_migration_section(raw_sql, "up")
+      if sliced_sql is None:
+        base_applied += 1
+        continue
+      res = _run_psql(
+        dbname=base_db, sql_text=sliced_sql, line_offset=offset, log_dir=log_dir,
+        case_name="base", phase_name="base_replay", rel_path=mig["path"],
+        start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+      )
+      if res["service_error"]:
+        return service_err_result(res["error"], res["db_code"], base_applied)
+      if not res["ok"]:
+        findings.append({
+          "rule": "SKIP_BASE_SQL",
+          "severity": "notice",
+          "blocking": False,
+          "root": root,
+          "file": mig["path"],
+          "line": res["line"] or 1,
+          "db_code": res["db_code"],
+          "scenario": "base",
+          "target": root,
+          "message": f"Base migration replay failed ({res['error']}); PR migrations in {root} were NOT verified (0 replayed).",
+          "fix": "Ensure base migrations apply cleanly on PostgreSQL 18 without missing extensions.",
+        })
+        return ({
+          "root": root,
+          "engine": "postgres",
+          "verdict": "FAIL_PR_SQL" if any(f.get("blocking") for f in findings) else "SKIP_BASE_SQL",
+          "base_applied": base_applied,
+          "base_expected": len(base_up),
+          "pr_applied": 0,
+          "pr_expected": len(pr_up),
+          "first_failed_file": mig["path"],
+          "line": res["line"],
+          "db_code": res["db_code"],
+          "scenarios": {},
+          "up_down": {"status": "NOT_APPLICABLE"},
+          "skipped_checks": ["BASE_REPLAY_FAILED"],
+        }, findings)
+      base_applied += 1
+
+    base_schema, bs_res = query_schema(base_db, "base")
+    if base_schema is None:
+      return service_err_result(bs_res["error"], bs_res["db_code"], base_applied)
+
+    pr_up_prepared: list[tuple[dict[str, Any], str, int]] = []
+    for mig in pr_up:
+      raw_sql = loader("head", mig["path"]) or ""
+      sliced_sql, offset = slice_migration_section(raw_sql, "up")
+      if sliced_sql is not None:
+        pr_up_prepared.append((mig, sliced_sql, offset))
+
+    scenarios: dict[str, dict[str, Any]] = {}
+    pr_applied_count = 0
+    rewrite_reported: set[str] = set()
+    rolling_deploy_done = False
+
+    def run_pg_pr_sequence(work_db: str, scenario_name: str, install_rewrite_hook: bool = False) -> tuple[bool, int, dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]]]:
+      if install_rewrite_hook:
+        et = _run_psql(
+          dbname=work_db, sql_command=PG_EVENT_TRIGGER_SQL, tuples_only=True,
+          log_dir=log_dir, case_name=scenario_name, phase_name="install_rewrite_trigger",
+          rel_path=root, start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+        )
+        if not et["ok"]:
+          skipped_checks.append("table_rewrite_event_trigger")
+      applied = 0
+      captured_rewrites: list[dict[str, Any]] = []
+      for mig, sql_body, offset in pr_up_prepared:
+        res = _run_psql(
+          dbname=work_db, sql_text=sql_body, line_offset=offset, log_dir=log_dir,
+          case_name=scenario_name, phase_name="pr_up", rel_path=mig["path"],
+          start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+        )
+        for rw in res["rewrites"]:
+          captured_rewrites.append({**rw, "file": mig["path"]})
+        if not res["ok"]:
+          return False, applied, mig, res, captured_rewrites
+        applied += 1
+      return True, applied, None, None, captured_rewrites
+
+    def emit_rewrite_warnings(post_schema: dict[str, Any], captured_rewrites: list[dict[str, Any]]) -> None:
+      reason_map = {1: "persistence changed", 2: "column default changed", 4: "column data type changed", 8: "access method changed"}
+      # 1. Native PG 18 table_rewrite event trigger hits.
+      for rw in captured_rewrites:
+        t_lbl = rw["table"]
+        if t_lbl in rewrite_reported:
+          continue
+        rewrite_reported.add(t_lbl)
+        r_code = rw["reason"]
+        r_desc = ", ".join(desc for bit, desc in reason_map.items() if r_code & bit) or f"code={r_code}"
+        findings.append({
+          "rule": "PG_TABLE_REWRITE",
+          "severity": "error" if strict else "warning",
+          "blocking": strict,
+          "root": root,
+          "file": rw["file"],
+          "line": 1,
+          "db_code": f"TABLE_REWRITE_{r_code}",
+          "scenario": "table_rewrite",
+          "target": t_lbl,
+          "message": f"PostgreSQL ALTER TABLE triggered table_rewrite on {t_lbl} ({r_desc}); storage file rewritten (does not estimate production table size or lock wait).",
+          "fix": "Consider expand-contract (add new column, backfill in batches, swap) to avoid ACCESS EXCLUSIVE table rewrite on large tables.",
+        })
+      # 2. Supplementary same-OID pg_class.relfilenode change check.
+      base_rf = base_schema.get("relfilenodes") or {}
+      post_rf = post_schema.get("relfilenodes") or {}
+      for oid, b_info in sorted(base_rf.items()):
+        p_info = post_rf.get(oid)
+        if not p_info or p_info[2] == b_info[2]:
+          continue
+        t_lbl = f"{p_info[0]}.{p_info[1]}"
+        if t_lbl in rewrite_reported:
+          continue
+        rewrite_reported.add(t_lbl)
+        findings.append({
+          "rule": "PG_TABLE_REWRITE",
+          "severity": "error" if strict else "warning",
+          "blocking": strict,
+          "root": root,
+          "file": pr_up[-1]["path"],
+          "line": 1,
+          "db_code": "RELFILENODE_CHANGED",
+          "scenario": "table_rewrite",
+          "target": t_lbl,
+          "message": f"PostgreSQL storage file relfilenode changed for {t_lbl} ({b_info[2]} -> {p_info[2]}); storage file rewritten (does not estimate production table size or lock wait).",
+          "fix": "Verify whether the DDL rewrites a large production table under an ACCESS EXCLUSIVE lock.",
+        })
+
+    # 3. Scenario: empty (+ table_rewrite trigger & rolling-deploy check).
+    work_empty = f"smr_work_{tag}_empty"
+    cl_e = clone_from_base(work_empty)
+    if not cl_e["ok"]:
+      return service_err_result(cl_e["error"], cl_e["db_code"], base_applied)
+    try:
+      ok_e, app_e, fail_mig_e, fail_res_e, rw_e = run_pg_pr_sequence(work_empty, "empty", install_rewrite_hook=True)
+      if not ok_e and fail_res_e and fail_res_e["service_error"]:
+        return service_err_result(fail_res_e["error"], fail_res_e["db_code"], base_applied)
+      if ok_e:
+        scenarios["empty"] = {"status": "PASS", "applied": app_e}
+        pr_applied_count = max(pr_applied_count, app_e)
+        post_e, _ = query_schema(work_empty, "empty_post")
+        if post_e is not None:
+          emit_rewrite_warnings(post_e, rw_e)
+          base_cols = {(c[0], c[1], c[2]) for c in (base_schema.get("columns") or [])}
+          post_cols = {(c[0], c[1], c[2]) for c in (post_e.get("columns") or [])}
+          findings.extend(_scan_rolling_deploy_refs(base_cols, post_cols, pr_up_prepared, base_files, loader, root, strict))
+          rolling_deploy_done = True
+      else:
+        assert fail_mig_e is not None and fail_res_e is not None
+        scenarios["empty"] = {"status": "FAIL", "file": fail_mig_e["path"], "line": fail_res_e["line"], "error": fail_res_e["error"]}
+        findings.append({
+          "rule": "FAIL_PR_SQL",
+          "severity": "error",
+          "blocking": True,
+          "root": root,
+          "file": fail_mig_e["path"],
+          "line": fail_res_e["line"] or 1,
+          "db_code": fail_res_e["db_code"],
+          "scenario": "empty",
+          "target": root,
+          "message": f"PostgreSQL empty scenario failed: {fail_res_e['error']}",
+          "fix": _suggest_sql_fix(fail_res_e["error"], "empty"),
+        })
+    finally:
+      drop_db(work_empty)
+      if work_empty in created_dbs:
+        created_dbs.remove(work_empty)
+
+    # 4. Scenario: clean (2 distinct rows + readback).
+    clean_seed_ok = False
+    clean_pr_ok = False
+    rem_c = _remaining_budget_sec(deadline_epoch)
+    if rem_c is not None and rem_c <= 0:
+      skipped_checks.append("DEADLINE_CUTOFF")
+    elif not (base_schema.get("tables") or {}):
+      scenarios["clean"] = {"status": "NOT_APPLICABLE", "reason": "NO_TABLES", "tested": 0, "planned": 0}
+    else:
+      work_clean = f"smr_work_{tag}_clean"
+      cl_c = clone_from_base(work_clean)
+      if not cl_c["ok"]:
+        return service_err_result(cl_c["error"], cl_c["db_code"], base_applied)
+      try:
+        seed_sql_c = _pg_build_seed_sql(base_schema, "clean")
+        s_res = _run_psql(
+          dbname=work_clean, sql_text=seed_sql_c, tuples_only=True, log_dir=log_dir,
+          case_name="clean", phase_name="seed", rel_path=root,
+          start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+        )
+        if s_res["service_error"]:
+          return service_err_result(s_res["error"], s_res["db_code"], base_applied)
+        try:
+          seed_c = json.loads([ln.strip() for ln in s_res["stdout"].splitlines() if ln.strip()][-1])
+        except (IndexError, json.JSONDecodeError):
+          seed_c = {"status": "SKIP_SEED", "reason": "SEED_PARSE_ERR", "tested": 0, "planned": len(base_schema["tables"]), "skipped_tables": {}}
+        if seed_c.get("status") != "SEEDED":
+          scenarios["clean"] = seed_c
+          if seed_c.get("status") == "SKIP_SEED":
+            skipped_checks.append(f"clean:{seed_c.get('reason', 'SKIP_SEED')}")
+        else:
+          clean_seed_ok = True
+          if seed_c.get("skipped_tables"):
+            skipped_checks.append(f"clean_partial:{len(seed_c['skipped_tables'])}")
+          ok_c, app_c, fail_mig_c, fail_res_c, rw_c = run_pg_pr_sequence(work_clean, "clean", install_rewrite_hook=not rolling_deploy_done)
+          if not ok_c and fail_res_c and fail_res_c["service_error"]:
+            return service_err_result(fail_res_c["error"], fail_res_c["db_code"], base_applied)
+          if ok_c:
+            clean_pr_ok = True
+            pr_applied_count = max(pr_applied_count, app_c)
+            scenarios["clean"] = {"status": "PASS", "reason": "OK", "tested": seed_c["tested"], "planned": seed_c["planned"]}
+            if not rolling_deploy_done:
+              post_c, _ = query_schema(work_clean, "clean_post")
+              if post_c is not None:
+                emit_rewrite_warnings(post_c, rw_c)
+          else:
+            assert fail_mig_c is not None and fail_res_c is not None
+            scenarios["clean"] = {"status": "FAIL", "reason": fail_res_c["db_code"], "file": fail_mig_c["path"], "line": fail_res_c["line"]}
+            findings.append({
+              "rule": "FAIL_PR_SQL",
+              "severity": "error",
+              "blocking": True,
+              "root": root,
+              "file": fail_mig_c["path"],
+              "line": fail_res_c["line"] or 1,
+              "db_code": fail_res_c["db_code"],
+              "scenario": "clean",
+              "target": root,
+              "message": f"PostgreSQL clean (2 seeded rows) scenario failed: {fail_res_c['error']}",
+              "fix": _suggest_sql_fix(fail_res_c["error"], "clean"),
+            })
+      finally:
+        drop_db(work_clean)
+        if work_clean in created_dbs:
+          created_dbs.remove(work_clean)
+
+    # 5. Scenario: dirty (NULL + duplicate rows; default ::warning unless SMR_STRICT=1).
+    rem_d = _remaining_budget_sec(deadline_epoch)
+    if rem_d is not None and rem_d <= 0:
+      skipped_checks.append("DEADLINE_CUTOFF")
+    elif (base_schema.get("tables") or {}):
+      work_dirty = f"smr_work_{tag}_dirty"
+      cl_d = clone_from_base(work_dirty)
+      if not cl_d["ok"]:
+        return service_err_result(cl_d["error"], cl_d["db_code"], base_applied)
+      try:
+        seed_sql_d = _pg_build_seed_sql(base_schema, "dirty")
+        sd_res = _run_psql(
+          dbname=work_dirty, sql_text=seed_sql_d, tuples_only=True, log_dir=log_dir,
+          case_name="dirty", phase_name="seed", rel_path=root,
+          start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+        )
+        if sd_res["service_error"]:
+          return service_err_result(sd_res["error"], sd_res["db_code"], base_applied)
+        try:
+          seed_d = json.loads([ln.strip() for ln in sd_res["stdout"].splitlines() if ln.strip()][-1])
+        except (IndexError, json.JSONDecodeError):
+          seed_d = {"status": "SKIP_SEED", "reason": "SEED_PARSE_ERR", "tested": 0, "planned": len(base_schema["tables"])}
+        if seed_d.get("status") != "SEEDED":
+          scenarios["dirty"] = seed_d
+          if seed_d.get("status") == "SKIP_SEED":
+            skipped_checks.append(f"dirty:{seed_d.get('reason', 'SKIP_SEED')}")
+        else:
+          ok_d, _app_d, fail_mig_d, fail_res_d, _rw_d = run_pg_pr_sequence(work_dirty, "dirty")
+          if not ok_d and fail_res_d and fail_res_d["service_error"]:
+            return service_err_result(fail_res_d["error"], fail_res_d["db_code"], base_applied)
+          if ok_d:
+            scenarios["dirty"] = {"status": "PASS", "reason": "OK", "tested": seed_d["tested"], "planned": seed_d["planned"]}
+          else:
+            assert fail_mig_d is not None and fail_res_d is not None
+            scenarios["dirty"] = {"status": "FAIL", "reason": fail_res_d["db_code"], "file": fail_mig_d["path"], "line": fail_res_d["line"]}
+            already_failed = scenarios.get("empty", {}).get("status") == "FAIL" or scenarios.get("clean", {}).get("status") == "FAIL"
+            if not already_failed:
+              findings.append({
+                "rule": "DIRTY_SEED_FAIL",
+                "severity": "error" if strict else "warning",
+                "blocking": strict,
+                "root": root,
+                "file": fail_mig_d["path"],
+                "line": fail_res_d["line"] or 1,
+                "db_code": fail_res_d["db_code"],
+                "scenario": "dirty",
+                "target": root,
+                "message": f"PostgreSQL dirty (NULL/duplicate rows) scenario failed while empty/clean passed: {fail_res_d['error']}",
+                "fix": _suggest_sql_fix(fail_res_d["error"], "dirty"),
+              })
+      finally:
+        drop_db(work_dirty)
+        if work_dirty in created_dbs:
+          created_dbs.remove(work_dirty)
+
+    # 6. Scenario: up -> down verification.
+    up_down: dict[str, Any] = {"status": "NOT_APPLICABLE"}
+    rem_u = _remaining_budget_sec(deadline_epoch)
+    if pr_down and (clean_pr_ok or scenarios.get("empty", {}).get("status") == "PASS") and (rem_u is None or rem_u > 0):
+      work_down = f"smr_work_{tag}_down"
+      cl_u = clone_from_base(work_down)
+      if not cl_u["ok"]:
+        return service_err_result(cl_u["error"], cl_u["db_code"], base_applied)
+      try:
+        base_sig = _pg_normalized_schema_sig(base_schema)
+        if base_schema.get("tables"):
+          _run_psql(
+            dbname=work_down, sql_text=_pg_build_seed_sql(base_schema, "clean"), tuples_only=True,
+            log_dir=log_dir, case_name="down", phase_name="seed", rel_path=root,
+            start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+          )
+        ok_up, _a_up, _fm_up, fr_up, _rw_u = run_pg_pr_sequence(work_down, "down_prep")
+        if not ok_up and fr_up and fr_up["service_error"]:
+          return service_err_result(fr_up["error"], fr_up["db_code"], base_applied)
+        if ok_up:
+          down_failed = False
+          for dmig in pr_down:
+            raw_d = loader("head", dmig["path"]) or ""
+            d_sql, d_off = slice_migration_section(raw_d, "down") if dmig.get("inline_section") else (raw_d, 0)
+            if d_sql is None:
+              continue
+            d_res = _run_psql(
+              dbname=work_down, sql_text=d_sql, line_offset=d_off, log_dir=log_dir,
+              case_name="down", phase_name="pr_down", rel_path=dmig["path"],
+              start_ts=start_ts, timeout_sec=_sql_timeout_sec(deadline_epoch),
+            )
+            if d_res["service_error"]:
+              return service_err_result(d_res["error"], d_res["db_code"], base_applied)
+            if not d_res["ok"]:
+              down_failed = True
+              up_down = {"status": "FAIL", "schema_restored": False, "seed_data_restored": False, "file": dmig["path"], "line": d_res["line"]}
+              findings.append({
+                "rule": "DOWN_MIGRATION_FAILED",
+                "severity": "error",
+                "blocking": True,
+                "root": root,
+                "file": dmig["path"],
+                "line": d_res["line"] or 1,
+                "db_code": d_res["db_code"],
+                "scenario": "down",
+                "target": root,
+                "message": f"PostgreSQL rollback (down) migration failed: {d_res['error']}",
+                "fix": "Fix the paired down migration so it reverses the PR up migration cleanly.",
+              })
+              break
+          if not down_failed:
+            post_down, _ = query_schema(work_down, "down_post")
+            schema_restored = post_down is not None and _pg_normalized_schema_sig(post_down) == base_sig
+            # Dropping a column or table in up destroys original values even if down re-adds the column.
+            pr_all_up_sql = "\n".join(s for _, s, _ in pr_up_prepared)
+            destructive_up = bool(re.search(r"\bDROP\s+(?:COLUMN|TABLE)\b", pr_all_up_sql, re.IGNORECASE))
+            data_restored = schema_restored and not destructive_up
+            up_down = {
+              "status": "PASS" if schema_restored else "WARN_SCHEMA_DRIFT",
+              "schema_restored": schema_restored,
+              "seed_data_restored": data_restored,
+            }
+            if not schema_restored:
+              findings.append({
+                "rule": "DOWN_SCHEMA_DRIFT",
+                "severity": "error" if strict else "warning",
+                "blocking": strict,
+                "root": root,
+                "file": pr_down[0]["path"],
+                "line": 1,
+                "db_code": "SCHEMA_DRIFT",
+                "scenario": "down",
+                "target": root,
+                "message": f"PostgreSQL rollback (down) succeeded but schema did not match base (schema_restored=False, seed_data_restored={data_restored}).",
+                "fix": "Ensure down migration reverses all DDL changes introduced by the up migration.",
+              })
+      finally:
+        drop_db(work_down)
+        if work_down in created_dbs:
+          created_dbs.remove(work_down)
+
+    has_blocking = any(f.get("blocking") for f in findings)
+    if has_blocking:
+      verdict = "FAIL_PR_SQL"
+    elif (not clean_seed_ok and bool(base_schema.get("tables"))) or skipped_checks:
+      verdict = "PARTIAL"
+    else:
+      verdict = "PASS"
+
+    first_err = next((f for f in findings if f.get("blocking")), None)
+    return ({
+      "root": root,
+      "engine": "postgres",
+      "verdict": verdict,
+      "base_applied": base_applied,
+      "base_expected": len(base_up),
+      "pr_applied": pr_applied_count,
+      "pr_expected": len(pr_up),
+      "first_failed_file": first_err["file"] if first_err else "",
+      "line": first_err["line"] if first_err else 0,
+      "db_code": first_err["db_code"] if first_err else "",
+      "scenarios": scenarios,
+      "up_down": up_down,
+      "skipped_checks": skipped_checks,
+    }, findings)
+  finally:
+    for db_left in list(reversed(created_dbs)):
+      drop_db(db_left)
 
 
 def format_check_output(
@@ -1922,13 +3173,25 @@ def _cmd_rehearse(args: argparse.Namespace) -> int:
           "skipped_checks": ["UNSUPPORTED_DIALECT"],
         })
     elif args.engine == "sqlite":
+      deadline_epoch = _parse_deadline_epoch()
       sq_chains = [c for c in plan["chains"] if c["engine"] == "sqlite"]
       for ch in sq_chains:
-        cres, cfinds = _rehearse_sqlite_chain(ch, loader, work_dir, log_dir, start_ts, strict)
+        cres, cfinds = _rehearse_sqlite_chain(
+          ch, loader, base_files, work_dir, log_dir, start_ts, strict, deadline_epoch=deadline_epoch
+        )
+        chain_results.append(cres)
+        all_findings.extend(cfinds)
+    elif args.engine == "postgres":
+      deadline_epoch = _parse_deadline_epoch()
+      pg_chains = [c for c in plan["chains"] if c["engine"] == "postgres"]
+      for idx, ch in enumerate(pg_chains):
+        cres, cfinds = _rehearse_postgres_chain(
+          ch, idx, loader, base_files, work_dir, log_dir, start_ts, strict, deadline_epoch=deadline_epoch
+        )
         chain_results.append(cres)
         all_findings.extend(cfinds)
     else:
-      raise NotImplementedError(f"Engine {args.engine} adapter belongs to Ticket 03")
+      raise ValueError(f"Unknown engine: {args.engine}")
 
     out = format_check_output(
       engine=args.engine,

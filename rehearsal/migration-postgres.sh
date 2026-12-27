@@ -1,0 +1,88 @@
+#!/bin/sh
+# Self-authored MIT PostgreSQL 18 service runner for Chainguard Checks.
+# Uses /var/tmp (disk-backed, never RAM-backed /tmp), verifies readiness via
+# real `SELECT 1` query, and keeps raw daemon logs off public GitHub stdout.
+set -eu
+
+PGDATA="${PGDATA:-/var/tmp/smr-pgdata}"
+PGPORT="${PGPORT:-5432}"
+PGUSER="${PGUSER:-postgres}"
+SMR_PG_LOG="${SMR_PG_LOG:-/var/tmp/smr-postgres-service.log}"
+export PGDATA PGPORT PGUSER
+
+now_s() {
+  date +%s
+}
+
+START_S="$(now_s)"
+log_phase() {
+  phase="$1"
+  rc="$2"
+  elapsed_ms=$(( ( $(now_s) - START_S ) * 1000 ))
+  printf 'service=postgres phase=%s elapsed_ms=%s rc=%s\n' "$phase" "$elapsed_ms" "$rc"
+}
+
+run_as_pg() {
+  if [ "$(id -u)" = 0 ]; then
+    su-exec postgres "$@"
+  else
+    "$@"
+  fi
+}
+
+mkdir -p "$PGDATA" "$(dirname "$SMR_PG_LOG")"
+: > "$SMR_PG_LOG"
+if [ "$(id -u)" = 0 ]; then
+  id postgres >/dev/null 2>&1 || adduser -S -D -H -s /bin/sh postgres
+  chown -R postgres "$PGDATA"
+  chmod 700 "$PGDATA"
+  chown postgres "$SMR_PG_LOG"
+fi
+
+if [ ! -f "$PGDATA/PG_VERSION" ]; then
+  log_phase initdb 0
+  if ! run_as_pg initdb --no-sync --pgdata="$PGDATA" --username="$PGUSER" --auth=trust --encoding=UTF8 --locale=C >>"$SMR_PG_LOG" 2>&1; then
+    log_phase initdb 1
+    exit 1
+  fi
+fi
+
+log_phase start 0
+run_as_pg postgres -D "$PGDATA" -h 127.0.0.1 -p "$PGPORT" -k "$PGDATA" -c fsync=off -c synchronous_commit=off -c full_page_writes=off >>"$SMR_PG_LOG" 2>&1 &
+daemon=$!
+
+cleanup() {
+  kill "$daemon" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'log_phase exit 143; exit 1' HUP INT TERM
+
+attempts=0
+ready=0
+while [ "$attempts" -lt 300 ]; do
+  if ! kill -0 "$daemon" 2>/dev/null; then
+    log_phase exit 1
+    exit 1
+  fi
+  if out="$(run_as_pg psql -X -h 127.0.0.1 -p "$PGPORT" -U "$PGUSER" -d postgres -tAc 'SELECT 1' 2>/dev/null)" && [ "$out" = "1" ]; then
+    ready=1
+    break
+  fi
+  attempts=$((attempts + 1))
+  sleep 0.2
+done
+
+if [ "$ready" -ne 1 ]; then
+  log_phase ready 1
+  exit 1
+fi
+
+log_phase ready 0
+printf '\n::service-ready::\n'
+
+set +e
+wait "$daemon"
+rc=$?
+set -e
+log_phase exit "$rc"
+exit 1

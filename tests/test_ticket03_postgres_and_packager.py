@@ -244,7 +244,7 @@ if sql_file:
     if ["public", "users", "email"] not in d["cols"]:
       d["cols"].append(["public", "users", "email"])
     save_state()
-  if "BROKEN_DOWN_SQL" in sql_text:
+  if "BROKEN_DOWN_SQL" in sql_text or "FROM_ANOTHER_FOLDER" in sql_text:
     sys.stderr.write(f"psql:{sql_file}:1: ERROR:  42P01: relation \"missing_tbl\" does not exist\n")
     sys.exit(3)
   sys.exit(0)
@@ -516,6 +516,30 @@ class TestTicket03PostgresAdapterRollingDeployAndGuards(unittest.TestCase):
       self.assertEqual(proc3.returncode, 1)
       self.assertEqual(_extract_receipt(proc3.stdout)["verdict"], "ERROR_SERVICE")
 
+  def test_postgres_migration_that_needs_an_unseen_table_is_unverified(self) -> None:
+    with tempfile.TemporaryDirectory() as td:
+      tmp = Path(td)
+      fake_psql = tmp / "fake_psql"
+      _write_fake_psql(fake_psql)
+      repo, base_sha, head_sha = _init_git_repo(
+        tmp / "repo",
+        base_files={"db/postgres/001_users.sql": "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, email TEXT);\n"},
+        pr_files={"db/postgres/002_orders.sql": "ALTER TABLE orders ADD COLUMN note TEXT; -- FROM_ANOTHER_FOLDER\n"},
+      )
+      args = ["rehearse", "--repo", str(repo), "--base", base_sha, "--head", head_sha, "--engine", "postgres"]
+      env = {
+        "SMR_PSQL_BIN": str(fake_psql),
+        "FAKE_PSQL_LOG": str(tmp / "psql.jsonl"),
+        "FAKE_PSQL_STATE": str(tmp / "state.json"),
+      }
+      proc = _run_smr([*args, "--work-dir", str(tmp / "w1")], env_extra=env)
+      self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+      self.assertEqual(_extract_receipt(proc.stdout)["verdict"], "SKIP_BASE_SQL")
+      self.assertTrue(any(a.startswith("::warning ") and "NOT rehearsed" in a for a in _extract_annotations(proc.stdout)))
+      self.assertEqual(json.loads((tmp / "state.json").read_text(encoding="utf-8"))["dbs"], {})
+      strict = _run_smr([*args, "--work-dir", str(tmp / "w2")], env_extra={**env, "SMR_STRICT": "1"})
+      self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+
   def test_rolling_deploy_scanner_table_qualified_precision_and_symlink_safety(self) -> None:
     with tempfile.TemporaryDirectory() as td:
       tmp = Path(td)
@@ -610,7 +634,7 @@ class TestTicket03PostgresAdapterRollingDeployAndGuards(unittest.TestCase):
       self.assertEqual(rec_dk["verdict"], "SKIP_BASE_SQL")
       self.assertIn("DISK_LOW", rec_dk["skipped_checks"])
 
-      # 3. Blocking collision in a_fail + disk low on base replay -> exit MUST remain 1 (monotonic P4).
+      # 3. Blocking (strict) collision in a_fail + disk low on base replay -> exit MUST remain 1 (monotonic P4).
       repo_col, bc, hc = _init_git_repo(
         tmp / "col",
         base_files={"a_fail/migrations/001_init.sql": "CREATE TABLE t1 (id INTEGER PRIMARY KEY);\n"},
@@ -621,7 +645,7 @@ class TestTicket03PostgresAdapterRollingDeployAndGuards(unittest.TestCase):
       )
       proc_col = _run_smr(
         ["rehearse", "--repo", str(repo_col), "--base", bc, "--head", hc, "--engine", "sqlite", "--work-dir", str(tmp / "wcol")],
-        env_extra={"SMR_MIN_FREE_MIB": "999999999"},
+        env_extra={"SMR_MIN_FREE_MIB": "999999999", "SMR_STRICT": "1"},
       )
       self.assertEqual(proc_col.returncode, 1, proc_col.stdout + proc_col.stderr)
       self.assertEqual(_extract_receipt(proc_col.stdout)["verdict"], "FAIL_PR_SQL")

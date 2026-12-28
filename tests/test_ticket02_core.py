@@ -136,15 +136,139 @@ class TestTicket02ConcreteCapabilities(unittest.TestCase):
         "rehearse", "--repo", str(repo), "--base", base_sha, "--head", head_sha,
         "--engine", "sqlite", "--work-dir", str(tmp / "work"), "--json-out", str(json_out),
       ])
-      self.assertEqual(rproc.returncode, 1, rproc.stdout + rproc.stderr)
+      # Some tools allow equal versions, so a collision warns. It also says the files were not rehearsed.
+      self.assertEqual(rproc.returncode, 0, rproc.stdout + rproc.stderr)
       full = json.loads(json_out.read_text(encoding="utf-8"))
       collisions = [f for f in full["findings"] if f["rule"] == "VERSION_COLLISION"]
       self.assertEqual(len(collisions), 1)
       self.assertEqual(collisions[0]["root"], "svc_b/migrations")
+      warned = [a for a in _extract_annotations(rproc.stdout) if "Duplicate up migration version 2" in a]
+      self.assertEqual(len(warned), 1)
+      self.assertTrue(warned[0].startswith("::warning "), warned[0])
+      self.assertIn("NOT rehearsed", warned[0])
+      receipt = _extract_receipt(rproc.stdout)
+      self.assertEqual((receipt["verdict"], receipt["roots_verified"], receipt["roots_unverified"]), ("PARTIAL", 1, 1))
+      self.assertIn("VERSION_COLLISION", receipt["skipped_checks"])
+      strict = _run_cli([
+        "rehearse", "--repo", str(repo), "--base", base_sha, "--head", head_sha,
+        "--engine", "sqlite", "--work-dir", str(tmp / "work_strict"),
+      ], env_extra={"SMR_STRICT": "1"})
+      self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+      self.assertEqual(_extract_receipt(strict.stdout)["verdict"], "FAIL_PR_SQL")
       self.assertTrue(
         any(e["reason"] == "lfs_pointer" for e in full["excluded"]),
         f"Expected LFS pointer to be recorded as excluded: {full['excluded']}",
       )
+
+  def _rehearse(
+    self, tmp: Path, base: dict[str, str], pr: dict[str, str], env: dict[str, str] | None = None,
+  ) -> tuple[int, dict, str]:
+    repo, base_sha, head_sha = _init_temp_git_repo(tmp, base_files=base, pr_files=pr)
+    proc = _run_cli([
+      "rehearse", "--repo", str(repo), "--base", base_sha, "--head", head_sha,
+      "--engine", "sqlite", "--work-dir", str(tmp / "work"),
+    ], env_extra=env)
+    return proc.returncode, _extract_receipt(proc.stdout), proc.stdout
+
+  def test_date_named_folders_are_distinct_versions_in_date_order(self) -> None:
+    # Diesel names folders 2024-01-02-094916_name, so the year alone is not the version.
+    with tempfile.TemporaryDirectory() as td:
+      code, receipt, out = self._rehearse(
+        Path(td),
+        base={
+          "migrations/2024-01-02-094916_users/up.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+          "migrations/2024-01-02-094916_users/down.sql": "DROP TABLE users;\n",
+        },
+        pr={
+          "migrations/2024-01-05-213000_nick/up.sql": "ALTER TABLE users ADD COLUMN nick TEXT;\n",
+          "migrations/2024-01-05-213000_nick/down.sql": "ALTER TABLE users DROP COLUMN nick;\n",
+          "migrations/2024-10-01-000000_rename/up.sql": "ALTER TABLE users RENAME COLUMN nick TO alias;\n",
+          "migrations/2024-10-01-000000_rename/down.sql": "ALTER TABLE users RENAME COLUMN alias TO nick;\n",
+        },
+      )
+      self.assertEqual((code, receipt["verdict"], receipt["pr_applied"]), (0, "PASS", 2), out)
+      self.assertNotIn("VERSION_COLLISION", out)
+    with tempfile.TemporaryDirectory() as td:
+      code, receipt, out = self._rehearse(
+        Path(td),
+        base={"migrations/2024-01-02-094916_users/up.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY);\n"},
+        pr={
+          "migrations/2024-01-05-213000_a/up.sql": "ALTER TABLE users ADD COLUMN a TEXT;\n",
+          "migrations/2024-01-05-213000_b/up.sql": "ALTER TABLE users ADD COLUMN b TEXT;\n",
+        },
+      )
+      self.assertIn("VERSION_COLLISION", receipt["skipped_checks"], out)
+
+  def test_goose_and_sql_migrate_down_sections_do_not_run_on_the_way_up(self) -> None:
+    for marker in ("+goose", "+migrate"):
+      with self.subTest(marker=marker), tempfile.TemporaryDirectory() as td:
+        def file(up: str, down: str) -> str:
+          return f"-- {marker} Up\n{up}\n\n-- {marker} Down\n{down}\n"
+        base = {"migrations/001_users.sql": file("CREATE TABLE users (id INTEGER PRIMARY KEY);", "DROP TABLE users;")}
+        name = "migrations/002_status.sql"
+        down = "ALTER TABLE users DROP COLUMN status;"
+        code, receipt, out = self._rehearse(
+          Path(td) / "bad", base, {name: file("ALTER TABLE users ADD COLUMN status TEXT NOT NULL;", down)},
+        )
+        self.assertEqual((code, receipt["verdict"], receipt["line"]), (1, "FAIL_PR_SQL", 2), out)
+        code, receipt, out = self._rehearse(
+          Path(td) / "good", base, {name: file("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'a';", down)},
+        )
+        self.assertEqual((code, receipt["verdict"]), (0, "PASS"), out)
+        self.assertIn("phase=pr_down", out)
+
+  def test_search_index_internals_are_not_user_rows(self) -> None:
+    base = {"migrations/001_notes.sql": (
+      "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
+      "CREATE TABLE notes_fts_log (id INTEGER PRIMARY KEY, note TEXT NOT NULL);\n"
+      "CREATE VIRTUAL TABLE notes_fts USING fts5(body);\n"
+    )}
+    with tempfile.TemporaryDirectory() as td:
+      code, _, out = self._rehearse(Path(td), base, {
+        "migrations/002_reindex.sql": "DROP TABLE notes_fts;\nCREATE VIRTUAL TABLE notes_fts USING fts5(body, tokenize='trigram');\n",
+      })
+      self.assertEqual(code, 0, out)
+      self.assertNotIn("SQLITE_DATA_LOSS", out)
+    # A user table that only looks like part of the index is still protected.
+    with tempfile.TemporaryDirectory() as td:
+      code, _, out = self._rehearse(Path(td), base, {
+        "migrations/002_rebuild.sql": "DROP TABLE notes_fts_log;\nCREATE TABLE notes_fts_log (id INTEGER PRIMARY KEY, note TEXT NOT NULL);\n",
+      })
+      self.assertEqual(code, 1, out)
+      self.assertIn("in notes_fts_log", out)
+
+  def test_migration_that_cannot_run_on_an_empty_database_is_unverified_not_failed(self) -> None:
+    base = {"migrations/001_users.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY);\n"}
+    # The table comes from somewhere this folder does not show, so rows are not what broke it.
+    missing = {"migrations/002_orders.sql": "ALTER TABLE orders ADD COLUMN note TEXT;\n"}
+    with tempfile.TemporaryDirectory() as td:
+      code, receipt, out = self._rehearse(Path(td), base, missing)
+      self.assertEqual((code, receipt["verdict"], receipt["roots_verified"]), (0, "SKIP_BASE_SQL", 0), out)
+      self.assertIn("UNVERIFIED (0 PR migrations replayed)", _extract_summary(out))
+      warned = [a for a in _extract_annotations(out) if a.startswith("::warning file=migrations/002_orders.sql,line=1::")]
+      self.assertEqual(len(warned), 1, out)
+      self.assertIn("NOT rehearsed", warned[0])
+    with tempfile.TemporaryDirectory() as td:
+      code, _, out = self._rehearse(Path(td), base, missing, env={"SMR_STRICT": "1"})
+      self.assertEqual(code, 1, out)
+    # Every other failure on an empty database is the migration's own.
+    with tempfile.TemporaryDirectory() as td:
+      code, receipt, out = self._rehearse(Path(td), base, {"migrations/002_seed.sql": "INSERT INTO users VALUES (1), (1);\n"})
+      self.assertEqual((code, receipt["verdict"]), (1, "FAIL_PR_SQL"), out)
+
+  def test_other_database_engines_are_unsupported_not_sqlite(self) -> None:
+    for folder in ("clickhouse", "cockroachdb", "duckdb"):
+      with self.subTest(folder=folder), tempfile.TemporaryDirectory() as td:
+        repo, base_sha, head_sha = _init_temp_git_repo(
+          Path(td),
+          base_files={f"db/{folder}/001_a.sql": "CREATE TABLE a (id INTEGER PRIMARY KEY);\n"},
+          pr_files={f"db/{folder}/002_b.sql": "ALTER TABLE a ADD COLUMN b TEXT;\n"},
+        )
+        out = Path(td) / "plan.json"
+        proc = _run_cli(["plan", "--repo", str(repo), "--base", base_sha, "--head", head_sha, "--layout", "directory", "--out", str(out)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plan = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((plan["sqlite"], plan["postgres"], len(plan["status"])), ([], [], 1))
 
   def test_sqlite_empty_pass_clean_fail_fix_pass_and_dbmate_line_offset(self) -> None:
     with tempfile.TemporaryDirectory() as td:

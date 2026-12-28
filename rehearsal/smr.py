@@ -33,8 +33,8 @@ IGNORED_SEGMENTS = {
   ".venv", "venv", "dist", "build", "target",
 }
 
-# Line-anchored dbmate-style marker (Decision #7 / D17).
-MIGRATE_MARKER_RE = re.compile(r"^\s*--\s*migrate:(up|down)\b", re.IGNORECASE)
+# Line-anchored section markers: dbmate (Decision #7 / D17), goose and sql-migrate.
+MIGRATE_MARKER_RE = re.compile(r"^\s*--\s*(?:migrate:|\+goose\s+|\+migrate\s+)(up|down)\b", re.IGNORECASE)
 
 # Versioned migration filename patterns (Decision #6).
 FLAT_MIGRATION_RE = re.compile(
@@ -45,6 +45,16 @@ SUBDIR_MIGRATION_RE = re.compile(
   r"^(?:(?P<root>.+)/)?(?P<ver>\d+)(?:[_.-][^/]+)?/(?P<leaf>migration|up|down)\.sql$",
   re.IGNORECASE,
 )
+
+# Diesel and similar tools name migrations 2024-01-02-094916_name; the whole date is the version.
+DATE_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-\d+)*(?=[_.\-]|$)")
+DATE_VERSION_DIGITS = 20
+
+# Folder or file name parts that name an engine this Check cannot run.
+UNSUPPORTED_ENGINE_NAMES = {
+  "mysql", "mariadb", "mssql", "sqlserver", "oracle", "clickhouse", "cockroach", "cockroachdb",
+  "duckdb", "snowflake", "bigquery",
+}
 
 # Dialect classification signals.
 UNSUPPORTED_SQL_RES = [
@@ -107,6 +117,11 @@ SOURCE_CODE_EXTS = {
   ".java", ".kt", ".cs", ".php", ".c", ".cpp", ".h", ".ex", ".exs", ".scala",
   ".swift", ".clj", ".graphql", ".gql",
 }
+# Errors that mean "this database lacks something", as opposed to "these rows break the change".
+MISSING_PIECE_RE = re.compile(
+  r"no such (?:table|column|function|module|index)|does not exist|syntax error|is not available",
+  re.IGNORECASE,
+)
 DEADLINE_RESERVE_SEC = 20.0
 DEFAULT_SQL_TIMEOUT_SEC = 30.0
 
@@ -202,6 +217,14 @@ def slice_migration_section(text: str, direction: str) -> tuple[str | None, int]
   return (None, 0)
 
 
+def _migration_version(digits: str, name: str) -> int:
+  dated = DATE_VERSION_RE.match(name)
+  if dated is None:
+    return int(digits)
+  # Pad so that names with and without a time part still sort by date.
+  return int(dated.group(0).replace("-", "").ljust(DATE_VERSION_DIGITS, "0"))
+
+
 def _parse_migration_path(path: str) -> dict[str, Any] | None:
   parts = [p for p in path.split("/") if p]
   if any(seg in IGNORED_SEGMENTS for seg in parts):
@@ -211,14 +234,14 @@ def _parse_migration_path(path: str) -> dict[str, Any] | None:
   m_sub = SUBDIR_MIGRATION_RE.match(path)
   if m_sub:
     root = m_sub.group("root") or "."
-    ver = int(m_sub.group("ver"))
+    ver = _migration_version(m_sub.group("ver"), parts[-2])
     leaf = m_sub.group("leaf").lower()
     direction = "down" if leaf == "down" else "up"
     return {"root": root, "version": ver, "direction": direction, "path": path}
   m_flat = FLAT_MIGRATION_RE.match(path)
   if m_flat:
     root = m_flat.group("root") or "."
-    ver = int(m_flat.group("ver"))
+    ver = _migration_version(m_flat.group("ver"), parts[-1])
     dir_tok = (m_flat.group("dir") or "").lower()
     direction = "down" if dir_tok == ".down" else "up"
     return {"root": root, "version": ver, "direction": direction, "path": path}
@@ -227,7 +250,7 @@ def _parse_migration_path(path: str) -> dict[str, Any] | None:
 
 def _classify_root_engine(root: str, contents: list[str]) -> str:
   segs = {seg.lower() for seg in root.split("/") if seg}
-  if segs & {"mysql", "mariadb", "mssql", "sqlserver", "oracle"}:
+  if segs & UNSUPPORTED_ENGINE_NAMES:
     return "unsupported"
   pg_hint = bool(segs & {"postgres", "postgresql", "pg", "psql"}) or any(
     "postgres" in s for s in segs
@@ -311,7 +334,7 @@ def build_migration_plan(
   def classify_file_dialect(path: str, text: str | None) -> str | None:
     leaf = path.rsplit("/", 1)[-1].lower()
     leaf_tokens = {tok for tok in re.split(r"[^a-z0-9]+", leaf) if tok}
-    if leaf_tokens & {"mysql", "mariadb", "mssql", "sqlserver", "oracle"}:
+    if leaf_tokens & UNSUPPORTED_ENGINE_NAMES:
       return "unsupported"
     pg_name = bool(leaf_tokens & {"postgres", "postgresql", "pg", "psql"})
     sqlite_name = bool(leaf_tokens & {"sqlite", "sqlite3"})
@@ -671,7 +694,13 @@ def _inspect_sqlite_schema(conn: sqlite3.Connection) -> dict[str, Any]:
   rows = conn.execute(
     "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
   ).fetchall()
+  # A search index keeps its own bookkeeping rows and rewrites them freely; they are not user data.
+  index_internals = {
+    r[1] for r in conn.execute("PRAGMA table_list").fetchall() if r[2] in ("virtual", "shadow")
+  }
   for tname, ddl in rows:
+    if tname in index_internals:
+      continue
     qt = _quote_ident(tname)
     xinfo = conn.execute(f"PRAGMA table_xinfo({qt})").fetchall()
     cols = []
@@ -1278,6 +1307,70 @@ def _scan_rolling_deploy_refs(
   return findings
 
 
+def _collision_findings(chain: dict[str, Any], strict: bool) -> list[dict[str, Any]]:
+  """Warn by default: Prisma and others allow equal versions, and only the owner knows which tool runs them."""
+  root = chain["root"]
+  findings = []
+  for col in chain["collisions"]:
+    p_list = ", ".join(_sanitize_path_display(p, 80) for p in col["paths"])
+    findings.append({
+      "rule": "VERSION_COLLISION",
+      "severity": "error" if strict else "warning",
+      "blocking": strict,
+      "root": root,
+      "file": col["paths"][-1],
+      "line": 1,
+      "db_code": "VERSION_COLLISION",
+      "scenario": "merge_tree",
+      "target": f"{root}#v{col['version']}",
+      "message": f"Duplicate {col['direction']} migration version {col['version']} in {root}: {p_list}. These files were NOT rehearsed.",
+      "fix": "If your migration tool needs unique versions, renumber one of them.",
+    })
+  return findings
+
+
+def _unreplayable_on_empty(
+  engine: str,
+  chain: dict[str, Any],
+  mig: dict[str, Any],
+  res: dict[str, Any],
+  base_applied: int,
+  findings: list[dict[str, Any]],
+  skipped_checks: list[str],
+  scenarios: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+  """The PR needs something this replay does not have, so rows cannot be what broke it."""
+  root = chain["root"]
+  findings.append({
+    "rule": "SKIP_PR_SQL",
+    "severity": "warning",
+    "blocking": False,
+    "root": root,
+    "file": mig["path"],
+    "line": res["line"] or 1,
+    "db_code": res["db_code"],
+    "scenario": "empty",
+    "target": root,
+    "message": f"Fails on an empty database too ({res['error']}), so it was NOT rehearsed with rows.",
+    "fix": "Check the SQL, or whether this folder holds every migration the PR depends on.",
+  })
+  return ({
+    "root": root,
+    "engine": engine,
+    "verdict": "SKIP_BASE_SQL",
+    "base_applied": base_applied,
+    "base_expected": len(chain["base_up"]),
+    "pr_applied": 0,
+    "pr_expected": len(chain["pr_up"]),
+    "first_failed_file": mig["path"],
+    "line": res["line"],
+    "db_code": res["db_code"],
+    "scenarios": scenarios,
+    "up_down": {"status": "NOT_APPLICABLE"},
+    "skipped_checks": [*skipped_checks, "EMPTY_REPLAY_FAILED"],
+  }, findings)
+
+
 def _suggest_sql_fix(err_msg: str, scenario: str) -> str:
   low = err_msg.lower()
   if "not null" in low or "contains null values" in low:
@@ -1303,29 +1396,17 @@ def _rehearse_sqlite_chain(
   findings: list[dict[str, Any]] = []
   skipped_checks: list[str] = []
 
-  # 1. Surface any merge-tree version collisions as blocking findings.
-  for col in chain["collisions"]:
-    p_list = ", ".join(_sanitize_path_display(p, 80) for p in col["paths"])
-    findings.append({
-      "rule": "VERSION_COLLISION",
-      "severity": "error",
-      "blocking": True,
-      "root": root,
-      "file": col["paths"][-1],
-      "line": 1,
-      "db_code": "VERSION_COLLISION",
-      "scenario": "merge_tree",
-      "target": f"{root}#v{col['version']}",
-      "message": f"Duplicate {col['direction']} migration version {col['version']} in {root}: {p_list}.",
-      "fix": "Renumber one of the colliding migrations so each version is unique within this directory.",
-    })
+  # 1. Surface merge-tree version collisions.
+  findings.extend(_collision_findings(chain, strict))
+  if findings:
+    skipped_checks.append("VERSION_COLLISION")
 
   base_up = chain["base_up"]
   pr_up = chain["pr_up"]
   pr_down = chain["pr_down"]
 
   if not pr_up:
-    verdict = "FAIL_PR_SQL" if findings else "PASS"
+    verdict = "PASS" if not findings else "FAIL_PR_SQL" if strict else "SKIP_BASE_SQL"
     return ({
       "root": root,
       "engine": "sqlite",
@@ -1502,6 +1583,10 @@ def _rehearse_sqlite_chain(
       else:
         assert fail_mig_e is not None and fail_res_e is not None
         scenarios["empty"] = {"status": "FAIL", "file": fail_mig_e["path"], "line": fail_res_e["line"], "error": fail_res_e["error"]}
+        if not strict and MISSING_PIECE_RE.search(fail_res_e["error"]):
+          return _unreplayable_on_empty(
+            "sqlite", chain, fail_mig_e, fail_res_e, base_applied, findings, skipped_checks, scenarios
+          )
         findings.append({
           "rule": "FAIL_PR_SQL",
           "severity": "error",
@@ -2213,28 +2298,16 @@ def _rehearse_postgres_chain(
   findings: list[dict[str, Any]] = []
   skipped_checks: list[str] = []
 
-  for col in chain["collisions"]:
-    p_list = ", ".join(_sanitize_path_display(p, 80) for p in col["paths"])
-    findings.append({
-      "rule": "VERSION_COLLISION",
-      "severity": "error",
-      "blocking": True,
-      "root": root,
-      "file": col["paths"][-1],
-      "line": 1,
-      "db_code": "VERSION_COLLISION",
-      "scenario": "merge_tree",
-      "target": f"{root}#v{col['version']}",
-      "message": f"Duplicate {col['direction']} migration version {col['version']} in {root}: {p_list}.",
-      "fix": "Renumber one of the colliding migrations so each version is unique within this directory.",
-    })
+  findings.extend(_collision_findings(chain, strict))
+  if findings:
+    skipped_checks.append("VERSION_COLLISION")
 
   base_up = chain["base_up"]
   pr_up = chain["pr_up"]
   pr_down = chain["pr_down"]
 
   if not pr_up:
-    verdict = "FAIL_PR_SQL" if findings else "PASS"
+    verdict = "PASS" if not findings else "FAIL_PR_SQL" if strict else "SKIP_BASE_SQL"
     return ({
       "root": root,
       "engine": "postgres",
@@ -2567,6 +2640,10 @@ def _rehearse_postgres_chain(
       else:
         assert fail_mig_e is not None and fail_res_e is not None
         scenarios["empty"] = {"status": "FAIL", "file": fail_mig_e["path"], "line": fail_res_e["line"], "error": fail_res_e["error"]}
+        if not strict and MISSING_PIECE_RE.search(fail_res_e["error"]):
+          return _unreplayable_on_empty(
+            "postgres", chain, fail_mig_e, fail_res_e, base_applied, findings, skipped_checks, scenarios
+          )
         findings.append({
           "rule": "FAIL_PR_SQL",
           "severity": "error",

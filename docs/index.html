@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seeded Migration Rehearsal: recorded replay</title>
+  <meta name="description" content="One SQL migration passes on an empty database, fails on two existing rows, and passes once the SQL is fixed.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23b4231a' d='M0 0h16v8H0z'/%3E%3Cpath fill='%230a6b45' d='M0 8h16v8H0z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap">
+      <p class="product">Seeded Migration Rehearsal</p>
+      <h1>This migration passes CI on an empty database. Two existing rows break it.</h1>
+      <p class="lede">Compare three recorded results for the same pull request. Every result comes from the command-line tool’s own output. This page replays that output and never starts a Check.</p>
+      <div id="package-live"></div>
+      <div id="stage-tabs" class="tabs" role="tablist" aria-label="Recorded results"></div>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="load-error" class="load-error" role="alert" hidden></p>
+    <noscript><p class="load-error">This page needs JavaScript to read replay-data.json.</p></noscript>
+    <div id="stage-panel" class="panel" role="tabpanel" tabindex="0" hidden></div>
+  </main>
+</body>
+</html>

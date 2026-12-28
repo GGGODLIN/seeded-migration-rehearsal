@@ -1,0 +1,211 @@
+{
+  "provenance": "DETERMINISTIC_REPLAY",
+  "liveReceipt": null,
+  "baseFile": {
+    "path": "migrations/001_create_users.sql",
+    "sql": "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL\n);\n"
+  },
+  "seededRows": {
+    "table": "users",
+    "columns": [
+      "id",
+      "email"
+    ],
+    "rows": [
+      [
+        1001,
+        "smr1@example.invalid"
+      ],
+      [
+        1002,
+        "smr2@example.invalid"
+      ]
+    ]
+  },
+  "stages": [
+    {
+      "id": "empty-db",
+      "title": "Empty database",
+      "explanation": "This is what CI tests when it starts from a fresh database. The table has no rows, so nothing violates the new NOT NULL column.",
+      "provenance": "DETERMINISTIC_REPLAY",
+      "liveReceipt": null,
+      "scenario": "empty",
+      "sqlPath": "migrations/002_add_user_status.sql",
+      "sql": "-- Give every user an account status.\nALTER TABLE users ADD COLUMN status TEXT NOT NULL;\n",
+      "diff": "diff --git a/migrations/002_add_user_status.sql b/migrations/002_add_user_status.sql\nnew file mode 100644\nindex 0000000..6ecb50a\n--- /dev/null\n+++ b/migrations/002_add_user_status.sql\n@@ -0,0 +1,2 @@\n+-- Give every user an account status.\n+ALTER TABLE users ADD COLUMN status TEXT NOT NULL;\n",
+      "exitCode": null,
+      "verdict": null,
+      "scenarios": {
+        "empty": {
+          "status": "PASS",
+          "applied": 1
+        }
+      },
+      "findings": [],
+      "annotations": [],
+      "summary": null,
+      "receipt": null,
+      "receiptLine": null,
+      "phaseLog": [
+        "BEGIN engine=sqlite case=empty phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=95",
+        "END rc=0 db_code=OK line=0 reason=ok"
+      ]
+    },
+    {
+      "id": "seeded-rows",
+      "title": "Two existing rows",
+      "explanation": "The SQL is unchanged, but the users table now holds two rows. Neither has a status, so the database rejects the column.",
+      "provenance": "DETERMINISTIC_REPLAY",
+      "liveReceipt": null,
+      "scenario": "clean",
+      "sqlPath": "migrations/002_add_user_status.sql",
+      "sql": "-- Give every user an account status.\nALTER TABLE users ADD COLUMN status TEXT NOT NULL;\n",
+      "diff": "diff --git a/migrations/002_add_user_status.sql b/migrations/002_add_user_status.sql\nnew file mode 100644\nindex 0000000..6ecb50a\n--- /dev/null\n+++ b/migrations/002_add_user_status.sql\n@@ -0,0 +1,2 @@\n+-- Give every user an account status.\n+ALTER TABLE users ADD COLUMN status TEXT NOT NULL;\n",
+      "exitCode": 1,
+      "verdict": "FAIL_PR_SQL",
+      "scenarios": {
+        "empty": {
+          "status": "PASS",
+          "applied": 1
+        },
+        "clean": {
+          "status": "FAIL",
+          "reason": "SQLITE_ERROR",
+          "file": "migrations/002_add_user_status.sql",
+          "line": 2,
+          "tested": 1,
+          "planned": 1,
+          "skipped_tables": {}
+        },
+        "dirty": {
+          "status": "FAIL",
+          "reason": "SQLITE_ERROR",
+          "file": "migrations/002_add_user_status.sql",
+          "line": 2
+        }
+      },
+      "findings": [
+        {
+          "rule": "FAIL_PR_SQL",
+          "severity": "error",
+          "blocking": true,
+          "root": "migrations",
+          "file": "migrations/002_add_user_status.sql",
+          "line": 2,
+          "db_code": "SQLITE_ERROR",
+          "scenario": "clean",
+          "target": "migrations",
+          "message": "SQLite clean (2 seeded rows) scenario failed: Error near line 3: Cannot add a NOT NULL column with default value NULL",
+          "fix": "Add a valid DEFAULT value or add the column nullable, backfill existing rows, then enforce NOT NULL."
+        }
+      ],
+      "annotations": [
+        "::error file=migrations/002_add_user_status.sql,line=2::[clean] (migrations) SQLite clean (2 seeded rows) scenario failed: Error near line 3: Cannot add a NOT NULL column with default value NULL Fix: Add a valid DEFAULT value or add the column nullable, backfill existing rows, then enforce NOT NULL."
+      ],
+      "summary": "### Seeded Migration Rehearsal (sqlite) — FAILED (FAIL_PR_SQL)\nverdict=FAIL_PR_SQL first_cause=FAIL_PR_SQL findings_total=1 unique=1 annotations_emitted=1 omitted=0\nFirst cause: FAIL_PR_SQL at migrations/002_add_user_status.sql:2 — Add a valid DEFAULT value or add the column nullable, backfill existing rows, then enforce NOT NULL.\n- migrations [sqlite] FAIL_PR_SQL base=1/1 pr=1/1\nroots_total=1 roots_shown=1 roots_omitted=0",
+      "receipt": {
+        "verdict": "FAIL_PR_SQL",
+        "exit": 1,
+        "reason": "FAIL_PR_SQL",
+        "base_sha": "cb0e800a898ba12beedd2abff3a3497f113965e4",
+        "head_sha": "29b1a02e4d006711625856b25aa21d1ac6d151d6",
+        "merge_sha": "29b1a02e4d006711625856b25aa21d1ac6d151d6",
+        "engine": "sqlite",
+        "roots_total": 1,
+        "roots_verified": 0,
+        "roots_partial": 0,
+        "roots_unverified": 0,
+        "roots_failed": 1,
+        "base_applied": 1,
+        "base_expected": 1,
+        "pr_applied": 1,
+        "pr_expected": 1,
+        "first_failed_root": "migrations",
+        "first_failed_file": "migrations/002_add_user_status.sql",
+        "line": 2,
+        "db_code": "SQLITE_ERROR",
+        "skipped_checks": []
+      },
+      "receiptLine": "SMR_RECEIPT {\"verdict\":\"FAIL_PR_SQL\",\"exit\":1,\"reason\":\"FAIL_PR_SQL\",\"base_sha\":\"cb0e800a898ba12beedd2abff3a3497f113965e4\",\"head_sha\":\"29b1a02e4d006711625856b25aa21d1ac6d151d6\",\"merge_sha\":\"29b1a02e4d006711625856b25aa21d1ac6d151d6\",\"engine\":\"sqlite\",\"roots_total\":1,\"roots_verified\":0,\"roots_partial\":0,\"roots_unverified\":0,\"roots_failed\":1,\"base_applied\":1,\"base_expected\":1,\"pr_applied\":1,\"pr_expected\":1,\"first_failed_root\":\"migrations\",\"first_failed_file\":\"migrations/002_add_user_status.sql\",\"line\":2,\"db_code\":\"SQLITE_ERROR\",\"skipped_checks\":[]}",
+      "phaseLog": [
+        "BEGIN engine=sqlite case=base phase=base_replay file=migrations/001_create_users.sql elapsed_ms=70",
+        "END rc=0 db_code=OK line=0 reason=ok",
+        "BEGIN engine=sqlite case=empty phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=95",
+        "END rc=0 db_code=OK line=0 reason=ok",
+        "BEGIN engine=sqlite case=clean phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=105",
+        "END rc=1 db_code=SQLITE_ERROR line=2 reason=Error near line 3: Cannot add a NOT NULL column with default value NULL",
+        "BEGIN engine=sqlite case=dirty phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=113",
+        "END rc=1 db_code=SQLITE_ERROR line=2 reason=Error near line 3: Cannot add a NOT NULL column with default value NULL"
+      ]
+    },
+    {
+      "id": "fixed-sql",
+      "title": "Fixed SQL, same rows",
+      "explanation": "The pull request now sets a default. The same two rows get a valid status and the migration applies.",
+      "provenance": "DETERMINISTIC_REPLAY",
+      "liveReceipt": null,
+      "scenario": "clean",
+      "sqlPath": "migrations/002_add_user_status.sql",
+      "sql": "-- Give every user an account status.\nALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';\n",
+      "diff": "diff --git a/migrations/002_add_user_status.sql b/migrations/002_add_user_status.sql\nindex 6ecb50a..e2d701a 100644\n--- a/migrations/002_add_user_status.sql\n+++ b/migrations/002_add_user_status.sql\n@@ -1,2 +1,2 @@\n -- Give every user an account status.\n-ALTER TABLE users ADD COLUMN status TEXT NOT NULL;\n+ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';\n",
+      "exitCode": 0,
+      "verdict": "PASS",
+      "scenarios": {
+        "empty": {
+          "status": "PASS",
+          "applied": 1
+        },
+        "clean": {
+          "status": "PASS",
+          "reason": "OK",
+          "tested": 1,
+          "planned": 1,
+          "skipped_tables": {}
+        },
+        "dirty": {
+          "status": "PASS",
+          "reason": "OK",
+          "tested": 1,
+          "planned": 1
+        }
+      },
+      "findings": [],
+      "annotations": [],
+      "summary": "### Seeded Migration Rehearsal (sqlite) — VERIFIED\nverdict=PASS first_cause=PASS findings_total=0 unique=0 annotations_emitted=0 omitted=0\n- migrations [sqlite] PASS base=1/1 pr=1/1\nroots_total=1 roots_shown=1 roots_omitted=0",
+      "receipt": {
+        "verdict": "PASS",
+        "exit": 0,
+        "reason": "PASS",
+        "base_sha": "cb0e800a898ba12beedd2abff3a3497f113965e4",
+        "head_sha": "d420edb9f181e0b0a9625616534be331a333302b",
+        "merge_sha": "d420edb9f181e0b0a9625616534be331a333302b",
+        "engine": "sqlite",
+        "roots_total": 1,
+        "roots_verified": 1,
+        "roots_partial": 0,
+        "roots_unverified": 0,
+        "roots_failed": 0,
+        "base_applied": 1,
+        "base_expected": 1,
+        "pr_applied": 1,
+        "pr_expected": 1,
+        "first_failed_root": "",
+        "first_failed_file": "",
+        "line": 0,
+        "db_code": "",
+        "skipped_checks": []
+      },
+      "receiptLine": "SMR_RECEIPT {\"verdict\":\"PASS\",\"exit\":0,\"reason\":\"PASS\",\"base_sha\":\"cb0e800a898ba12beedd2abff3a3497f113965e4\",\"head_sha\":\"d420edb9f181e0b0a9625616534be331a333302b\",\"merge_sha\":\"d420edb9f181e0b0a9625616534be331a333302b\",\"engine\":\"sqlite\",\"roots_total\":1,\"roots_verified\":1,\"roots_partial\":0,\"roots_unverified\":0,\"roots_failed\":0,\"base_applied\":1,\"base_expected\":1,\"pr_applied\":1,\"pr_expected\":1,\"first_failed_root\":\"\",\"first_failed_file\":\"\",\"line\":0,\"db_code\":\"\",\"skipped_checks\":[]}",
+      "phaseLog": [
+        "BEGIN engine=sqlite case=base phase=base_replay file=migrations/001_create_users.sql elapsed_ms=67",
+        "END rc=0 db_code=OK line=0 reason=ok",
+        "BEGIN engine=sqlite case=empty phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=81",
+        "END rc=0 db_code=OK line=0 reason=ok",
+        "BEGIN engine=sqlite case=clean phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=89",
+        "END rc=0 db_code=OK line=0 reason=ok",
+        "BEGIN engine=sqlite case=dirty phase=pr_up file=migrations/002_add_user_status.sql elapsed_ms=98",
+        "END rc=0 db_code=OK line=0 reason=ok"
+      ]
+    }
+  ]
+}

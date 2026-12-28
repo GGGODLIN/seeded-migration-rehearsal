@@ -122,6 +122,12 @@ MISSING_PIECE_RE = re.compile(
   r"no such (?:table|column|function|module|index)|does not exist|syntax error|is not available",
   re.IGNORECASE,
 )
+# Most migration tools wrap each file in a transaction, and these statements only work inside one.
+NEEDS_TRANSACTION_RE = re.compile(r"^[^\n-]*\b(?:LOCK\s+TABLE|ON\s+COMMIT\s+DROP|SET\s+LOCAL)\b", re.IGNORECASE | re.MULTILINE)
+OWN_TRANSACTION_RE = re.compile(
+  r"^\s*(?:BEGIN|COMMIT|START\s+TRANSACTION)(?:\s+(?:TRANSACTION|WORK|ISOLATION\b[^;]*))?\s*;|\b(?:CONCURRENTLY|VACUUM)\b",
+  re.IGNORECASE | re.MULTILINE,
+)
 DEADLINE_RESERVE_SEC = 20.0
 DEFAULT_SQL_TIMEOUT_SEC = 30.0
 
@@ -246,6 +252,21 @@ def _parse_migration_path(path: str) -> dict[str, Any] | None:
     direction = "down" if dir_tok == ".down" else "up"
     return {"root": root, "version": ver, "direction": direction, "path": path}
   return None
+
+
+def _engine_named_by_folder(root: str) -> str | None:
+  """A project that keeps one folder per engine has already said which engine runs the files."""
+  segs = {seg.lower() for seg in root.split("/") if seg}
+  named = {
+    engine
+    for engine, names in (
+      ("unsupported", UNSUPPORTED_ENGINE_NAMES),
+      ("postgres", {"postgres", "postgresql", "pg", "psql"}),
+      ("sqlite", {"sqlite", "sqlite3"}),
+    )
+    if segs & names
+  }
+  return named.pop() if len(named) == 1 else None
 
 
 def _classify_root_engine(root: str, contents: list[str]) -> str:
@@ -399,8 +420,10 @@ def build_migration_plan(
     else:
       root_default = _classify_root_engine(root, sample_texts)
 
+    folder_engine = _engine_named_by_folder(root)
+
     def resolve_engine(path: str) -> str:
-      return explicit_by_path.get(path) or stem_engine.get(migration_stem(path)) or root_default
+      return folder_engine or explicit_by_path.get(path) or stem_engine.get(migration_stem(path)) or root_default
 
     engines = sorted({resolve_engine(m["path"]) for m in r_base} | {resolve_engine(m["path"]) for m in r_head})
     for engine in engines:
@@ -1932,7 +1955,7 @@ def _run_psql(
   start_ts: float,
   timeout_sec: float = DEFAULT_SQL_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-  """Invoke psql with -X, ON_ERROR_STOP=1, VERBOSITY=verbose, and NEVER -1 (PG 18 contract)."""
+  """Invoke psql with -X, ON_ERROR_STOP=1 and VERBOSITY=verbose; -1 only for files that cannot run without it."""
   cfg = _pg_conn_params()
   sql_file: Path | None = None
   raw_log = log_dir / f"pg_{case_name}_{phase_name}_{time.time_ns()}.log"
@@ -1950,6 +1973,8 @@ def _run_psql(
   if sql_text is not None:
     sql_file = log_dir / f"pg_sql_{case_name}_{phase_name}_{time.time_ns()}.sql"
     sql_file.write_text(sql_text.lstrip("\ufeff"), encoding="utf-8")
+    if NEEDS_TRANSACTION_RE.search(sql_text) and not OWN_TRANSACTION_RE.search(sql_text):
+      cmd.append("-1")
     cmd.extend(["-f", str(sql_file)])
   elif sql_command is not None:
     cmd.extend(["-c", sql_command])

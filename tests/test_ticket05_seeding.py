@@ -125,6 +125,22 @@ CREATE TABLE settings (id serial PRIMARY KEY, level int NOT NULL DEFAULT 5 CHECK
       _, result, out = _rehearse(Path(td), "postgres", base, "ALTER TABLE other ADD COLUMN note text;\n", self.env)
     self.assertNotIn("TARGET_NOT_SEEDED", [f["rule"] for f in result["findings"]], out)
 
+  def test_files_that_need_one_transaction_get_one(self) -> None:
+    # goose, Drizzle and others run each file in a transaction, and these statements rely on it.
+    base = "CREATE TABLE users (id bigserial PRIMARY KEY, email text NOT NULL);\n"
+    needs = {
+      "lock": "LOCK TABLE users IN EXCLUSIVE MODE;\n",
+      "temporary table": "CREATE TEMP TABLE plan ON COMMIT DROP AS SELECT id FROM users;\nSELECT count(*) FROM plan;\n",
+    }
+    for name, sql in needs.items():
+      with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+        code, result, out = _rehearse(Path(td), "postgres", base, sql + "ALTER TABLE users ADD COLUMN nick text;\n", self.env)
+        self.assertEqual((code, result["verdict"]), (0, "PASS"), out)
+    with tempfile.TemporaryDirectory() as td:
+      sql = "-- LOCK TABLE is not needed here\nCREATE INDEX CONCURRENTLY users_email ON users (email);\n"
+      code, result, out = _rehearse(Path(td), "postgres", base, sql, self.env)
+      self.assertEqual((code, result["verdict"]), (0, "PASS"), out)
+
   def test_rows_that_base_migrations_insert_count_as_existing_rows(self) -> None:
     base = "CREATE TABLE only_one (id int PRIMARY KEY CHECK (id = 1));\nINSERT INTO only_one VALUES (1);\n"
     with tempfile.TemporaryDirectory() as td:
@@ -133,6 +149,13 @@ CREATE TABLE settings (id serial PRIMARY KEY, level int NOT NULL DEFAULT 5 CHECK
 
 
 class TestSqliteSeeding(unittest.TestCase):
+  def test_folder_named_after_an_engine_decides_the_engine(self) -> None:
+    # Many projects keep one folder per engine and reuse type names such as UUID or TIMESTAMP WITH TIME ZONE.
+    base = "CREATE TABLE runs (id UUID PRIMARY KEY, body BLOB, at TIMESTAMP WITH TIME ZONE, meta JSONB);\n"
+    with tempfile.TemporaryDirectory() as td:
+      code, result, out = _rehearse(Path(td), "sqlite", base, "ALTER TABLE runs ADD COLUMN note TEXT;\n")
+    self.assertEqual((code, result["verdict"], [c["engine"] for c in result["chains"]]), (0, "PASS", ["sqlite"]), out)
+
   def test_tables_that_reference_each_other_receive_rows(self) -> None:
     base = (
       "CREATE TABLE teams (id INTEGER PRIMARY KEY, owner_id INTEGER REFERENCES people (id));\n"

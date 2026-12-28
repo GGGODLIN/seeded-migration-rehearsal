@@ -162,6 +162,14 @@ CREATE TABLE settings (id serial PRIMARY KEY, level int NOT NULL DEFAULT 5 CHECK
         self.assertFalse(secret in out or "4111" in out, f"{name}: a row value reached the log")
         self.assertFalse(td in out, f"{name}: a machine path reached the log")
 
+  def test_one_table_rewrite_gives_one_warning(self) -> None:
+    base = "CREATE TABLE orders (id bigserial PRIMARY KEY, total integer NOT NULL);\n"
+    with tempfile.TemporaryDirectory() as td:
+      code, result, out = _rehearse(Path(td), "postgres", base, "ALTER TABLE orders ALTER COLUMN total TYPE bigint;\n", self.env)
+    rewrites = [f for f in result["findings"] if f["rule"] == "PG_TABLE_REWRITE"]
+    self.assertEqual((code, len(rewrites)), (0, 1), out)
+    self.assertIn("orders", rewrites[0]["message"])
+
   def test_rows_that_base_migrations_insert_count_as_existing_rows(self) -> None:
     base = "CREATE TABLE only_one (id int PRIMARY KEY CHECK (id = 1));\nINSERT INTO only_one VALUES (1);\n"
     with tempfile.TemporaryDirectory() as td:

@@ -2693,9 +2693,9 @@ def _rehearse_postgres_chain(
       # 1. Native PG 18 table_rewrite event trigger hits.
       for rw in captured_rewrites:
         t_lbl = rw["table"]
-        if t_lbl in rewrite_reported:
+        if rw["oid"] in rewrite_reported:
           continue
-        rewrite_reported.add(t_lbl)
+        rewrite_reported.add(rw["oid"])
         r_code = rw["reason"]
         r_desc = ", ".join(desc for bit, desc in reason_map.items() if r_code & bit) or f"code={r_code}"
         findings.append({
@@ -2708,8 +2708,8 @@ def _rehearse_postgres_chain(
           "db_code": f"TABLE_REWRITE_{r_code}",
           "scenario": "table_rewrite",
           "target": t_lbl,
-          "message": f"PostgreSQL ALTER TABLE triggered table_rewrite on {t_lbl} ({r_desc}); storage file rewritten (does not estimate production table size or lock wait).",
-          "fix": "Consider expand-contract (add new column, backfill in batches, swap) to avoid ACCESS EXCLUSIVE table rewrite on large tables.",
+          "message": f"This rewrites every row of {t_lbl} ({r_desc}) and blocks reads and writes while it runs. How long depends on the table size, which this Check cannot see.",
+          "fix": "On a large table, add a new column, backfill it in batches, then switch over.",
         })
       # 2. Supplementary same-OID pg_class.relfilenode change check.
       base_rf = base_schema.get("relfilenodes") or {}
@@ -2719,9 +2719,9 @@ def _rehearse_postgres_chain(
         if not p_info or p_info[2] == b_info[2]:
           continue
         t_lbl = f"{p_info[0]}.{p_info[1]}"
-        if t_lbl in rewrite_reported:
+        if oid in rewrite_reported:
           continue
-        rewrite_reported.add(t_lbl)
+        rewrite_reported.add(oid)
         findings.append({
           "rule": "PG_TABLE_REWRITE",
           "severity": "error" if strict else "warning",
@@ -2732,8 +2732,8 @@ def _rehearse_postgres_chain(
           "db_code": "RELFILENODE_CHANGED",
           "scenario": "table_rewrite",
           "target": t_lbl,
-          "message": f"PostgreSQL storage file relfilenode changed for {t_lbl} ({b_info[2]} -> {p_info[2]}); storage file rewritten (does not estimate production table size or lock wait).",
-          "fix": "Verify whether the DDL rewrites a large production table under an ACCESS EXCLUSIVE lock.",
+          "message": f"This replaces the stored data of {t_lbl}, which can block reads and writes while it runs. How long depends on the table size, which this Check cannot see.",
+          "fix": "Check how large this table is in production before you merge.",
         })
 
     # 3. Scenario: empty (+ table_rewrite trigger & rolling-deploy check).

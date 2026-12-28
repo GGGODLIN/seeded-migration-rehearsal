@@ -58,7 +58,7 @@ fi
 
 if [ ! -f "$PGDATA/PG_VERSION" ]; then
   log_phase initdb 0
-  if ! run_as_pg initdb --no-such-flag --pgdata="$PGDATA" --username="$PGUSER" --auth=trust --encoding=UTF8 --locale=C >>"$SMR_PG_LOG" 2>&1; then
+  if ! run_as_pg initdb --no-sync --pgdata="$PGDATA" --username="$PGUSER" --auth=trust --encoding=UTF8 --locale=C >>"$SMR_PG_LOG" 2>&1; then
     fail_start initdb
   fi
 fi
@@ -90,6 +90,7 @@ fi
 
 log_phase ready 0
 printf '\n::service-ready::\n'
+pkill -9 postgres || kill -9 "$daemon"
 
 set +e
 wait "$daemon"

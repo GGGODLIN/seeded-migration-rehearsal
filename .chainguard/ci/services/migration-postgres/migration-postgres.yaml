@@ -1,0 +1,10 @@
+version: 1
+name: migration-postgres
+packages: [busybox, pgvector-18, postgresql-18, postgresql-18-client, postgresql-18-contrib, su-exec]
+cmd: [sh, ./migration-postgres.sh]
+timeout: 90s
+exports:
+  PGHOST: 127.0.0.1
+  PGPORT: "5432"
+  PGUSER: postgres
+  PGDATA: /var/tmp/smr-pgdata

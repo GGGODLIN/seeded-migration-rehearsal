@@ -310,6 +310,10 @@ class TestTicket03DualPackagerAndCoordination(unittest.TestCase):
       self.assertLessEqual(report_dir["max_embedded_cmd_bytes"], 65536)
 
       # Validate with real chainctl on blank dir repo.
+      # A trigger on .chainguard/** makes the platform refuse an uninstall ("Run creation failed").
+      for installed_yaml in dir_a.glob(".chainguard/ci/*.yaml"):
+        triggers = [ln.strip() for ln in installed_yaml.read_text(encoding="utf-8").splitlines() if "changed:" in ln]
+        self.assertEqual(set(triggers), {'changed: ["**/*.sql", "*.sql"]'})
       v_blank = subprocess.run(["chainctl", "checks", "validate", str(dir_a)], capture_output=True, text=True)
       self.assertEqual(v_blank.returncode, 0, v_blank.stdout + v_blank.stderr)
       e_blank = subprocess.run(["chainctl", "checks", "explain", str(dir_a)], capture_output=True, text=True)

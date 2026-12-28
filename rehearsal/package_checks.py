@@ -19,7 +19,8 @@ DEFAULT_PG_SCRIPT = Path(__file__).resolve().with_name("migration-postgres.sh")
 
 MAX_EMBEDDED_CMD_BYTES = 65536
 MAX_INLINE_SERVICE_BYTES = 8192
-WHEN_CHANGED_PATTERNS = ["**/*.sql", "*.sql", ".chainguard/**"]
+# Do not add .chainguard/**: the platform would then refuse the pull request that uninstalls this Check.
+WHEN_CHANGED_PATTERNS = ["**/*.sql", "*.sql"]
 
 NETWORK_KEY_RE = re.compile(r"^\s*network\s*:", re.MULTILINE)
 RESERVED_VAR_RE = re.compile(r"^\s+(?:CHAINGUARD_|CG_)[A-Za-z0-9_]*\s*:", re.MULTILINE)

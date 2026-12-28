@@ -1,0 +1,6 @@
+version: 1
+environment:
+  packages: [busybox]
+checks:
+  hello:
+    cmd: [echo, "existing check still runs"]

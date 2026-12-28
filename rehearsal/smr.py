@@ -1280,7 +1280,7 @@ def _scan_rolling_deploy_refs(
 
 def _suggest_sql_fix(err_msg: str, scenario: str) -> str:
   low = err_msg.lower()
-  if "not null" in low:
+  if "not null" in low or "contains null values" in low:
     return "Add a valid DEFAULT value or add the column nullable, backfill existing rows, then enforce NOT NULL."
   if "unique" in low:
     return "Deduplicate existing rows (or handle NULL/duplicates) before creating the UNIQUE index or constraint."

@@ -264,6 +264,13 @@ class TestTicket03DualPackagerAndCoordination(unittest.TestCase):
     sh_check = subprocess.run(["sh", "-n", str(PG_SERVICE_SCRIPT)], capture_output=True, text=True)
     self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
     sh_body = PG_SERVICE_SCRIPT.read_text(encoding="utf-8")
+    # This repository runs its own Check, so the installed copy must not drift from the source.
+    installed = REPO_ROOT / ".chainguard" / "ci" / "services" / "migration-postgres"
+    for name in ("smr.py", "migration-postgres.sh"):
+      self.assertTrue(
+        (installed / name).read_bytes() == (REPO_ROOT / "rehearsal" / name).read_bytes(),
+        f"{name}: run package_checks.py --layout directory --out .",
+      )
     self.assertIn("/var/tmp/smr-pgdata", sh_body)
     self.assertIn("SELECT 1", sh_body)
     self.assertIn("::service-ready::", sh_body)
@@ -450,6 +457,8 @@ class TestTicket03PostgresAdapterRollingDeployAndGuards(unittest.TestCase):
       self.assertIn("file=db/migrations/002_status.sql,line=4::", errs[0])
       receipt1 = _extract_receipt(proc1.stdout)
       self.assertEqual(receipt1["db_code"], "23502")
+      # PostgreSQL never says "NOT NULL" here, but the reader needs the same concrete fix as on SQLite.
+      self.assertIn("Add a valid DEFAULT value", proc1.stdout)
       # Base DB & all work DBs were cleaned up in finally.
       st1 = json.loads(state1.read_text(encoding="utf-8"))
       self.assertEqual(st1["dbs"], {}, f"Leaked PG DBs: {st1['dbs']}")

@@ -7,6 +7,7 @@
 - **Prizes**: 1st $5,000 / 2nd $3,000 / 3rd $2,000 cash (per team; solo eligible) + Top 20 swag + public catalogue credit + private call with Chainguard
 - **Timeline (Asia/Taipei)**:
   - Pre-work allowed (Rule 04): Explicit head start permitted before Jan 28 ("You can get a head start by trying Checks and building your idea before the hackathon begins, as long as you submit by the deadline").
+  - Earlier work (Rule 06): "Existing projects are welcome, but you have to make significant changes and updates during the hackathon week. Mention them clearly when you submit, because we only judge the new work." Rule 04 allows a head start, and the rules do not say which of the two applies to a repository started before Jan 28. Keep visible, substantial work for Jan 28 to 31 and list it in the submission.
   - Official hacking window: `2027-01-28 02:30` to `2027-02-01 02:29` TPE (Jan 28 00:00 IST – Jan 31 23:59 IST). Late submissions are NOT accepted.
 - **Registration & Submission Counting (Rule 01, 02, 05, 09)**:
   - 1 project per team (solo = team of 1).

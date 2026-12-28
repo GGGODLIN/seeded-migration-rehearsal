@@ -1941,6 +1941,15 @@ def _pg_conn_params() -> dict[str, str]:
   }
 
 
+def _without_row_values(sqlstate: str, message: str) -> str:
+  """Checks results can be public, and PostgreSQL quotes the offending value in some errors."""
+  if sqlstate == "P0001":
+    return "the database raised its own exception (text withheld, it may contain row values)"
+  if sqlstate.startswith("22"):
+    return re.sub(r'"[^"]*"', '"[value]"', message)
+  return message
+
+
 def _run_psql(
   *,  # noqa: D400
   dbname: str,
@@ -2013,13 +2022,13 @@ def _run_psql(
     if m_line:
       err_line = int(m_line.group(1)) + line_offset
       sqlstate = m_line.group(2) or ""
-      err_msg = _sanitize_text(m_line.group(3))
+      err_msg = _without_row_values(sqlstate, _sanitize_text(m_line.group(3)))
     else:
       m_gen = PG_ERR_GENERIC_RE.search(stderr_txt)
       if m_gen:
         sqlstate = m_gen.group(1) or ""
-        err_msg = _sanitize_text(m_gen.group(2))
-      else:
+        err_msg = _without_row_values(sqlstate, _sanitize_text(m_gen.group(2)))
+      elif proc.returncode != 0:
         for ln in stderr_txt.splitlines():
           if ln.strip():
             err_msg = _sanitize_text(ln)
@@ -2343,7 +2352,7 @@ def _pg_build_seed_sql(base_schema: dict[str, Any], mode: str) -> str:
     # Rows that a base migration inserted are existing rows too.
     on_failure = (
       f"INSERT INTO _smr_seed_report VALUES ({key_sql}, 'SKIP_SEED', "
-      "COALESCE(NULLIF(SQLSTATE,'P0001'), left(SQLERRM, 40)), 0); "
+      "CASE WHEN SQLSTATE <> 'P0001' THEN SQLSTATE WHEN SQLERRM LIKE 'SMR|_%' ESCAPE '|' THEN SQLERRM ELSE 'TRIGGER_EXCEPTION' END, 0); "
     )
     if mode == "clean":
       on_failure = (

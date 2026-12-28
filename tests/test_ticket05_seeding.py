@@ -141,6 +141,27 @@ CREATE TABLE settings (id serial PRIMARY KEY, level int NOT NULL DEFAULT 5 CHECK
       code, result, out = _rehearse(Path(td), "postgres", base, sql, self.env)
       self.assertEqual((code, result["verdict"]), (0, "PASS"), out)
 
+  def test_failure_messages_do_not_repeat_row_values(self) -> None:
+    secret = "Jane-Doe-4111"
+    base = (
+      "CREATE TABLE people (id int PRIMARY KEY, ref text NOT NULL, born text NOT NULL, email text NOT NULL);\n"
+      f"INSERT INTO people VALUES (1, '{secret}', '{secret}', '{secret}'), (2, '{secret}', '{secret}', '{secret}');\n"
+    )
+    changes = {
+      "integer": "ALTER TABLE people ALTER COLUMN ref TYPE integer USING ref::integer;\n",
+      "date": "ALTER TABLE people ALTER COLUMN born TYPE date USING born::date;\n",
+      "enum": "CREATE TYPE kind AS ENUM ('a');\nALTER TABLE people ALTER COLUMN ref TYPE kind USING ref::kind;\n",
+      "unique": "CREATE UNIQUE INDEX people_email ON people (email);\n",
+      "check": "ALTER TABLE people ADD CONSTRAINT short_ref CHECK (length(ref) < 3);\n",
+      "raise": "DO $$ BEGIN RAISE EXCEPTION 'bad row: %', (SELECT ref FROM people LIMIT 1); END $$;\n",
+    }
+    for name, sql in changes.items():
+      with self.subTest(change=name), tempfile.TemporaryDirectory() as td:
+        code, result, out = _rehearse(Path(td), "postgres", base, sql, self.env)
+        self.assertEqual((code, result["verdict"]), (1, "FAIL_PR_SQL"), "expected a blocked run")
+        self.assertFalse(secret in out or "4111" in out, f"{name}: a row value reached the log")
+        self.assertFalse(td in out, f"{name}: a machine path reached the log")
+
   def test_rows_that_base_migrations_insert_count_as_existing_rows(self) -> None:
     base = "CREATE TABLE only_one (id int PRIMARY KEY CHECK (id = 1));\nINSERT INTO only_one VALUES (1);\n"
     with tempfile.TemporaryDirectory() as td:

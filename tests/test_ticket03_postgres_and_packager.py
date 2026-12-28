@@ -376,14 +376,15 @@ class TestTicket03DualPackagerAndCoordination(unittest.TestCase):
       self.assertEqual(run_sf.returncode, 1, run_sf.stdout + run_sf.stderr)
       self.assertEqual(_extract_receipt(run_sf.stdout)["verdict"], "FAIL_PR_SQL")
 
-  def test_service_that_cannot_start_says_the_migration_is_not_at_fault(self) -> None:
-    # When a service exits before it is ready, the platform never runs smr.py, so the script must explain itself.
+  def test_service_that_stops_says_the_migration_is_not_at_fault(self) -> None:
+    # The platform ends the Check as soon as its service exits, so smr.py cannot report it and the script must.
     ok, bad = "#!/bin/sh\nexit 0\n", "#!/bin/sh\nexit 1\n"
-    for phase, stubs in (
-      ("initdb", {"initdb": bad, "postgres": ok, "psql": bad}),
-      ("exit", {"initdb": ok, "postgres": bad, "psql": bad}),
+    for case, phase, ready, stubs in (
+      ("initdb fails", "initdb", False, {"initdb": bad, "postgres": ok, "psql": bad}),
+      ("daemon never starts", "exit", False, {"initdb": ok, "postgres": bad, "psql": bad}),
+      ("daemon dies later", "exit", True, {"initdb": ok, "postgres": "#!/bin/sh\nsleep 1\nexit 1\n", "psql": "#!/bin/sh\necho 1\n"}),
     ):
-      with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+      with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         for name, body in stubs.items():
           (tmp / name).write_text(body, encoding="utf-8")
@@ -394,10 +395,10 @@ class TestTicket03DualPackagerAndCoordination(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertRegex(proc.stdout, rf"service=postgres phase={phase} elapsed_ms=\d+ rc=1")
-        self.assertNotIn("::service-ready::", proc.stdout)
+        self.assertEqual("::service-ready::" in proc.stdout, ready)
         summary = proc.stdout.split("::sandbox-summary::\n", 1)[-1].split("::end-sandbox-summary::")[0]
         self.assertIn("ERROR_SERVICE", summary)
-        self.assertIn("No migration ran", summary)
+        self.assertIn("before the rehearsal finished", summary)
         self.assertIn("::error::ERROR_SERVICE", proc.stdout)
         self.assertNotIn("FAIL_PR_SQL", proc.stdout)
 

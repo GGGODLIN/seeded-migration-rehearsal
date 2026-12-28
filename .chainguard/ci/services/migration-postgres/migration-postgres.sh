@@ -27,6 +27,18 @@ log_phase() {
   printf 'service=postgres phase=%s elapsed_ms=%s rc=%s\n' "$phase" "$elapsed_ms" "$rc"
 }
 
+# The platform never starts the Check when its service exits before it is ready,
+# so this script is the only place that can tell the reader what happened.
+fail_start() {
+  log_phase "$1" 1
+  echo '::error::ERROR_SERVICE: PostgreSQL did not start, so no migration ran. Rerun the Check; your SQL was not tested.'
+  echo '::sandbox-summary::'
+  echo '### Seeded Migration Rehearsal (postgres) — NOT RUN (ERROR_SERVICE)'
+  echo "PostgreSQL stopped during \`$1\`. No migration ran, so this result says nothing about your SQL. Rerun the Check."
+  echo '::end-sandbox-summary::'
+  exit 1
+}
+
 run_as_pg() {
   if [ "$(id -u)" = 0 ]; then
     su-exec postgres "$@"
@@ -46,14 +58,12 @@ fi
 
 if [ ! -f "$PGDATA/PG_VERSION" ]; then
   log_phase initdb 0
-  if ! run_as_pg initdb --no-sync --pgdata="$PGDATA" --username="$PGUSER" --auth=trust --encoding=UTF8 --locale=C >>"$SMR_PG_LOG" 2>&1; then
-    log_phase initdb 1
-    exit 1
+  if ! run_as_pg initdb --no-such-flag --pgdata="$PGDATA" --username="$PGUSER" --auth=trust --encoding=UTF8 --locale=C >>"$SMR_PG_LOG" 2>&1; then
+    fail_start initdb
   fi
 fi
 
 log_phase start 0
-echo 'probe: refusing to start'; log_phase exit 1; exit 1
 run_as_pg postgres -D "$PGDATA" -h 127.0.0.1 -p "$PGPORT" -k "$PGDATA" -c fsync=off -c synchronous_commit=off -c full_page_writes=off >>"$SMR_PG_LOG" 2>&1 &
 daemon=$!
 
@@ -64,8 +74,7 @@ attempts=0
 ready=0
 while [ "$attempts" -lt 300 ]; do
   if ! kill -0 "$daemon" 2>/dev/null; then
-    log_phase exit 1
-    exit 1
+    fail_start exit
   fi
   if out="$(run_as_pg psql -X -h 127.0.0.1 -p "$PGPORT" -U "$PGUSER" -d postgres -tAc 'SELECT 1' 2>/dev/null)" && [ "$out" = "1" ]; then
     ready=1
@@ -76,8 +85,7 @@ while [ "$attempts" -lt 300 ]; do
 done
 
 if [ "$ready" -ne 1 ]; then
-  log_phase ready 1
-  exit 1
+  fail_start ready
 fi
 
 log_phase ready 0

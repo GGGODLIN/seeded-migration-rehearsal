@@ -779,23 +779,39 @@ def _normalized_schema_signature(schema: dict[str, Any]) -> dict[str, Any]:
   }
 
 
-def _topo_sort_tables(tables: dict[str, dict[str, Any]]) -> tuple[list[str], set[str]]:
-  deps: dict[str, set[str]] = {}
+def _plan_seed_order(tables: dict[str, dict[str, Any]]) -> tuple[list[str], set[str], dict[str, set[str]]]:
+  """Order tables parents first.
+
+  Tables that reference each other are common, and one side is nearly always nullable. Such a reference
+  is left NULL, so only a loop of mandatory references stays unordered.
+  Returns (ordered tables, unordered tables, columns to leave NULL per table).
+  """
+  nullable = {t: {c["name"] for c in info["columns"] if not c["notnull"] and not c["pk"]} for t, info in tables.items()}
+  null_cols: dict[str, set[str]] = {t: set() for t in tables}
+  waiting: dict[str, list[tuple[str, set[str]]]] = {}
   for tname, info in tables.items():
-    deps[tname] = {
-      fk["ref_table"] for fk in info["fks"]
-      if fk["ref_table"] in tables and fk["ref_table"] != tname
-    }
+    waiting[tname] = []
+    for fk in info["fks"]:
+      optional = nullable[tname] & set(fk["from_cols"])
+      if fk["ref_table"] == tname:
+        null_cols[tname] |= optional
+      elif fk["ref_table"] in tables:
+        waiting[tname].append((fk["ref_table"], optional))
   ordered: list[str] = []
-  remaining = set(tables.keys())
+  remaining = set(tables)
   while remaining:
-    ready = sorted(t for t in remaining if not (deps[t] & remaining))
+    pending = {t: [w for w in waiting[t] if w[0] in remaining] for t in remaining}
+    ready = sorted(t for t in remaining if not pending[t])
     if not ready:
-      return ordered, remaining
-    for t in ready:
-      ordered.append(t)
-      remaining.remove(t)
-  return ordered, set()
+      breakable = [t for t in remaining if all(optional for _, optional in pending[t])]
+      if not breakable:
+        return ordered, remaining, null_cols
+      ready = [min(breakable, key=lambda t: (len(pending[t]), t))]
+      for _, optional in pending[ready[0]]:
+        null_cols[ready[0]] |= optional
+    ordered.extend(ready)
+    remaining -= set(ready)
+  return ordered, set(), null_cols
 
 
 def _synth_value(col: dict[str, Any], row_idx: int, check_in: dict[str, list[str]], *, duplicate: bool = False) -> Any:
@@ -850,7 +866,7 @@ def _seed_sqlite_database(
   if not tables:
     return {"status": "NOT_APPLICABLE", "reason": "NO_TABLES", "tested": 0, "planned": 0, "snapshots": {}, "skipped_tables": {}}
 
-  ordered, cyclic = _topo_sort_tables(tables)
+  ordered, cyclic, null_cols = _plan_seed_order(tables)
   conn = sqlite3.connect(str(db_path))
   conn.execute("PRAGMA foreign_keys = ON;")
   tested_tables: list[str] = []
@@ -894,8 +910,7 @@ def _seed_sqlite_database(
       missing_parent = False
       for fk in info["fks"]:
         ref_t = fk["ref_table"]
-        if ref_t == tname:
-          # Self-referencing FK: allowed only if nullable.
+        if ref_t == tname or null_cols[tname] & set(fk["from_cols"]):
           continue
         if ref_t not in tables:
           missing_parent = True
@@ -957,18 +972,12 @@ def _seed_sqlite_database(
               row_map[cname] = val
           else:
             row_map[cname] = _synth_value(c, r_idx + int_offset, info["check_in"], duplicate=False)
-        # Apply self-referencing nullable FKs as NULL.
-        for fk in info["fks"]:
-          if fk["ref_table"] == tname:
-            for fc in fk["from_cols"]:
-              fc_meta = next((c for c in visible_cols if c["name"] == fc), None)
-              if fc_meta and not fc_meta["notnull"]:
-                row_map[fc] = None
         # Overlay verified parent FK tuples.
         for from_cols, _ref_t, _to_cols, pool, _base_m in fk_pools:
           chosen = pool[r_idx % len(pool)]
           for fc, pv in zip(from_cols, chosen):
             row_map[fc] = pv
+        row_map.update(dict.fromkeys(null_cols[tname]))
 
         vals = [row_map[cn] for cn in col_names]
         try:
@@ -1329,6 +1338,43 @@ def _collision_findings(chain: dict[str, Any], strict: bool) -> list[dict[str, A
   return findings
 
 
+CHANGED_TABLE_RE = re.compile(
+  r"\b(?:ALTER\s+TABLE(?:\s+IF\s+EXISTS)?(?:\s+ONLY)?|UPDATE(?:\s+ONLY)?|INDEX\b[^;]*?\bON(?:\s+ONLY)?)\s+"
+  r"(?:[\"`\[]?\w+[\"`\]]?\.)?[\"`\[]?(?P<table>\w+)",
+  re.IGNORECASE,
+)
+
+
+def _unseeded_target_findings(
+  root: str,
+  prepared: list[tuple[dict[str, Any], str, int]],
+  skipped_tables: dict[str, str],
+) -> list[dict[str, Any]]:
+  """Without rows in the table a PR changes, a pass says nothing about that table."""
+  reasons = {key.rsplit(".", 1)[-1].lower(): reason for key, reason in skipped_tables.items()}
+  findings = []
+  for mig, sql, offset in prepared:
+    for m in CHANGED_TABLE_RE.finditer(sql):
+      name = m.group("table")
+      reason = reasons.pop(name.lower(), None)
+      if reason is None:
+        continue
+      findings.append({
+        "rule": "TARGET_NOT_SEEDED",
+        "severity": "warning",
+        "blocking": False,
+        "root": root,
+        "file": mig["path"],
+        "line": sql.count("\n", 0, m.start("table")) + 1 + offset,
+        "db_code": str(reason),
+        "scenario": "clean",
+        "target": name,
+        "message": f"No test rows could be created in {name} ({reason}), so this result says nothing about existing rows there.",
+        "fix": f"Review the change to {name} by hand.",
+      })
+  return findings
+
+
 def _unreplayable_on_empty(
   engine: str,
   chain: dict[str, Any],
@@ -1611,6 +1657,7 @@ def _rehearse_sqlite_chain(
     clean_pr_ok = False
     try:
       seed_c = _seed_sqlite_database(work_clean, base_schema, "clean")
+      findings.extend(_unseeded_target_findings(root, pr_up_prepared, seed_c.get("skipped_tables") or {}))
       if seed_c["status"] != "SEEDED":
         scenarios["clean"] = {
           "status": seed_c["status"],
@@ -2028,6 +2075,9 @@ col_rows AS (
     a.attnum,
     a.attname AS col_name,
     format_type(a.atttypid, a.atttypmod) AS col_type,
+    CASE WHEN ty.typtype = 'd' THEN format_type(ty.typbasetype, ty.typtypmod) END AS base_type,
+    (SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = a.atttypid) AS enum_labels,
+    a.attidentity <> '' AS is_identity,
     a.attnotnull AS notnull,
     pg_get_expr(ad.adbin, ad.adrelid) AS dflt,
     CASE WHEN a.attgenerated <> '' THEN 1 ELSE 0 END AS hidden,
@@ -2043,6 +2093,7 @@ col_rows AS (
     ) AS is_unique
   FROM user_tables t
   JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
+  JOIN pg_type ty ON ty.oid = a.atttypid
   LEFT JOIN pg_attrdef ad ON ad.adrelid = t.oid AND ad.adnum = a.attnum
 ),
 fk_rows AS (
@@ -2069,7 +2120,8 @@ SELECT json_build_object(
         'columns', COALESCE((
           SELECT json_agg(json_build_object(
             'name', c.col_name, 'type', c.col_type, 'notnull', c.notnull,
-            'default', c.dflt, 'pk', c.pk, 'hidden', c.hidden, 'is_unique', c.is_unique
+            'default', c.dflt, 'pk', c.pk, 'hidden', c.hidden, 'is_unique', c.is_unique,
+            'base_type', c.base_type, 'enum_labels', c.enum_labels, 'is_identity', c.is_identity
           ) ORDER BY c.attnum)
           FROM col_rows c WHERE c.oid = t.oid
         ), '[]'::json),
@@ -2078,6 +2130,10 @@ SELECT json_build_object(
             'ref_table', f.ref_table, 'from_cols', f.from_cols, 'to_cols', f.to_cols
           ) ORDER BY f.con_oid)
           FROM fk_rows f WHERE f.oid = t.oid
+        ), '[]'::json),
+        'checks', COALESCE((
+          SELECT json_agg(pg_get_constraintdef(con.oid)) FROM pg_constraint con
+          WHERE con.conrelid = t.oid AND con.contype = 'c'
         ), '[]'::json),
         'unique_cols', COALESCE((
           SELECT json_agg(c.col_name ORDER BY c.attnum)
@@ -2125,135 +2181,163 @@ CREATE EVENT TRIGGER _smr_table_rewrite
 """
 
 
-def _pg_sql_literal(col: dict[str, Any], row_idx: int, *, duplicate: bool = False) -> str:
-  ctype = (col.get("type") or "").lower()
+PG_CHECK_ANY_RE = re.compile(r'"?(\w+)"?\)?(?:::[\w ]+)?\)?\s*=\s*ANY\s*\(+ARRAY\[(.*?)\]', re.IGNORECASE | re.DOTALL)
+PG_FIXED_LITERALS = (
+  (r"^interval", "'{n} days'"),
+  (r"range$", "'empty'"),
+  (r"^bool", "{b}"),
+  (r"^uuid", "'00000000-0000-4000-8000-{n:012d}'"),
+  (r"^jsonb?", "'{{\"smr\":{n}}}'"),
+  (r"^bytea", "'\\x736d72{n:02x}'"),
+  (r"^(?:inet|cidr)", "'192.0.2.{n}'"),
+  (r"^macaddr", "'08:00:2b:01:02:{n:02x}'"),
+  (r"^timestamp", "'2026-01-0{n} 00:00:0{n}+00'"),
+  (r"^date", "'2026-01-0{n}'"),
+  (r"^time", "'00:00:0{n}'"),
+)
+PG_GEOMETRY = {
+  "point": "'(1,{n})'", "lseg": "'[(0,0),(1,{n})]'", "box": "'(1,{n}),(0,0)'", "path": "'[(0,0),(1,{n})]'",
+  "polygon": "'((0,0),(1,{n}),(1,0))'", "circle": "'<(0,0),{n}>'", "line": "'{{1,-1,{n}}}'",
+}
+
+
+def _pg_quote_literal(text: str) -> str:
+  return "'" + text.replace("'", "''") + "'"
+
+
+def _pg_sql_literal(col: dict[str, Any], row_idx: int, allowed: list[str], *, duplicate: bool = False) -> str:
+  ctype = (col.get("base_type") or col.get("type") or "").lower()
   cname = (col.get("name") or "").lower()
-  idx = 1 if duplicate else (row_idx + 1)
+  n = 1 if duplicate else (row_idx + 1)
   if ctype.endswith("[]"):
-    return "ARRAY[]::" + ctype
-  if "bool" in ctype:
-    return "TRUE" if (idx % 2 == 1) else "FALSE"
-  if "uuid" in ctype:
-    return f"'00000000-0000-4000-8000-{idx:012d}'::uuid"
-  if "jsonb" in ctype:
-    return f"'{{\"smr\":{idx}}}'::jsonb"
-  if "json" in ctype:
-    return f"'{{\"smr\":{idx}}}'::json"
-  if "bytea" in ctype:
-    return f"'\\x736d72{idx:02x}'::bytea"
-  if "inet" in ctype or "cidr" in ctype:
-    return f"'192.0.2.{min(idx, 250)}'::inet"
-  if "timestamp" in ctype:
-    return f"'2026-01-0{min(idx, 9)} 00:00:0{min(idx, 9)}+00'"
-  if ctype == "date":
-    return f"'2026-01-0{min(idx, 9)}'::date"
-  if ctype.startswith("time"):
-    return f"'00:00:0{min(idx, 9)}'"
-  if any(tok in ctype for tok in ("int", "serial", "numeric", "decimal", "real", "double", "float")):
-    return str(1000 + idx)
+    return "'{}'"
+  choices = allowed or col.get("enum_labels") or []
+  if choices:
+    return _pg_quote_literal(choices[(n - 1) % len(choices)])
+  if ctype in PG_GEOMETRY:
+    return PG_GEOMETRY[ctype].format(n=n)
+  for pattern, template in PG_FIXED_LITERALS:
+    if re.search(pattern, ctype):
+      return template.format(n=n, b="TRUE" if n % 2 else "FALSE")
+  if re.match(r"(?:numeric|decimal)\(", ctype):
+    # A declared precision may leave no room for a large number.
+    return str(n)
+  if re.match(r"(?:smallint|integer|bigint|numeric|decimal|real|double precision|money|oid)\b", ctype):
+    return str(1000 + n)
   safe_name = re.sub(r"[^a-z0-9_]", "_", cname)[:24] or "col"
-  if "email" in cname:
-    return f"'smr{idx}@example.invalid'"
-  return f"'smr_{safe_name}_{idx}'"
+  text = f"smr{n}@example.invalid" if "email" in cname else f"smr_{safe_name}_{n}"
+  sized = re.search(r"\((\d+)\)$", ctype)
+  if sized and len(text) > int(sized.group(1)):
+    # Keep the row number, so short unique columns still differ.
+    text = f"{n}{text}"[: int(sized.group(1))]
+  return _pg_quote_literal(text)
+
+
+def _pg_allowed_values(checks: list[str]) -> dict[str, list[str]]:
+  allowed: dict[str, list[str]] = {}
+  for definition in checks:
+    for m in PG_CHECK_ANY_RE.finditer(definition):
+      values = [v.replace("''", "'") for v in re.findall(r"'((?:[^']|'')*)'", m.group(2))]
+      if values:
+        allowed[m.group(1)] = values
+  return allowed
 
 
 def _pg_build_seed_sql(base_schema: dict[str, Any], mode: str) -> str:
   """Generate single-round-trip FK-ordered PostgreSQL seeding + readback verification SQL."""
   tables = base_schema.get("tables") or {}
-  ordered, cyclic = _topo_sort_tables(tables)
+  ordered, cyclic, null_cols = _plan_seed_order(tables)
   lines: list[str] = [
     f"/* SMR_PG_SEED_INSERT {mode} */",
     "CREATE TEMP TABLE _smr_seed_report (tbl text, status text, reason text, inserted int);",
   ]
   for ct in sorted(cyclic):
-    esc = ct.replace("'", "''")
-    lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc}', 'SKIP_SEED', 'FK_CYCLE', 0);")
+    lines.append(f"INSERT INTO _smr_seed_report VALUES ({_pg_quote_literal(ct)}, 'SKIP_SEED', 'FK_CYCLE', 0);")
 
+  def table_sql(info: dict[str, Any]) -> str:
+    return f"{_quote_ident(info['schema'])}.{_quote_ident(info['table'])}"
+
+  target_rows = 3 if mode == "dirty" else 2
   for tkey in ordered:
     info = tables[tkey]
-    schema_name = info.get("schema", "public")
-    table_name = info.get("table", tkey.split(".")[-1])
-    fq = f"{_quote_ident(schema_name)}.{_quote_ident(table_name)}"
-    esc_key = tkey.replace("'", "''")
-    visible_cols = [c for c in info.get("columns", []) if c.get("hidden", 0) == 0]
+    fq = table_sql(info)
+    key_sql = _pg_quote_literal(tkey)
+    visible_cols = [c for c in info["columns"] if not c.get("hidden")]
     if not visible_cols:
-      lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SKIP_SEED', 'GENERATED_COLUMN', 0);")
+      lines.append(f"INSERT INTO _smr_seed_report VALUES ({key_sql}, 'SKIP_SEED', 'GENERATED_COLUMN', 0);")
       continue
     unique_set = set(info.get("unique_cols") or []) | {c["name"] for c in visible_cols if c.get("pk", 0) > 0}
-    fk_from_cols = {fc for fk in info.get("fks", []) for fc in (fk.get("from_cols") or [])}
-    nullable_targets = [
-      c["name"] for c in visible_cols
-      if not c.get("notnull") and c["name"] not in unique_set and c["name"] not in fk_from_cols
-    ]
-    dup_targets = [
-      c["name"] for c in visible_cols
-      if c["name"] not in unique_set and c["name"] not in fk_from_cols
-    ]
-    if mode == "dirty" and not nullable_targets and not dup_targets:
-      lines.append(f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'NOT_APPLICABLE', 'NO_DIRTY_TARGETS', 0);")
+    fk_from_cols = {fc for fk in info["fks"] for fc in fk["from_cols"]}
+    dup_targets = [c["name"] for c in visible_cols if c["name"] not in unique_set and c["name"] not in fk_from_cols]
+    nullable_targets = [c["name"] for c in visible_cols if c["name"] in dup_targets and not c.get("notnull")]
+    if mode == "dirty" and not dup_targets:
+      lines.append(f"INSERT INTO _smr_seed_report VALUES ({key_sql}, 'NOT_APPLICABLE', 'NO_DIRTY_TARGETS', 0);")
       continue
 
-    target_rows = 3 if mode == "dirty" else 2
-    col_names = [c["name"] for c in visible_cols]
-    qcols = ", ".join(_quote_ident(c) for c in col_names)
+    parents: dict[str, tuple[str, str]] = {}
+    for fk in info["fks"]:
+      if fk["ref_table"] != tkey and fk["ref_table"] in tables:
+        for fc, tc in zip(fk["from_cols"], fk["to_cols"]):
+          parents[fc] = (table_sql(tables[fk["ref_table"]]), _quote_ident(tc))
+    allowed = _pg_allowed_values(info.get("checks") or [])
 
-    # Map FK from-columns to parent lookup subqueries when referencing another table.
-    fk_subqueries: dict[str, tuple[str, str]] = {}
-    for fk in info.get("fks", []):
-      ref_t = fk.get("ref_table", "")
-      if ref_t == tkey or ref_t not in tables:
-        continue
-      ref_info = tables[ref_t]
-      ref_fq = f"{_quote_ident(ref_info.get('schema', 'public'))}.{_quote_ident(ref_info.get('table', ref_t))}"
-      for fc, tc in zip(fk.get("from_cols") or [], fk.get("to_cols") or []):
-        fk_subqueries[fc] = (ref_fq, _quote_ident(tc))
+    def value(c: dict[str, Any], r_idx: int) -> str:
+      name = c["name"]
+      if name in null_cols[tkey]:
+        return "NULL"
+      if name in parents:
+        # A different parent per row keeps one-to-one references unique.
+        parent, col = parents[name]
+        pick = f"SELECT {col} FROM {parent} ORDER BY ctid"
+        return f"COALESCE(({pick} OFFSET {r_idx} LIMIT 1), ({pick} LIMIT 1))"
+      if mode == "dirty" and r_idx == 0 and name in nullable_targets:
+        return "NULL"
+      duplicate = mode == "dirty" and r_idx > 0 and name in dup_targets
+      return _pg_sql_literal(c, r_idx, allowed.get(name, []), duplicate=duplicate)
 
-    inserts: list[str] = []
-    for r_idx in range(target_rows):
-      vals: list[str] = []
-      for c in visible_cols:
-        cname = c["name"]
-        if cname in fk_subqueries:
-          ref_fq, ref_col = fk_subqueries[cname]
-          vals.append(f"(SELECT {ref_col} FROM {ref_fq} LIMIT 1)")
-        elif mode == "dirty" and r_idx == 0 and cname in nullable_targets:
-          vals.append("NULL")
-        elif mode == "dirty" and r_idx in (1, 2) and cname in dup_targets:
-          vals.append(_pg_sql_literal(c, 0, duplicate=True))
-        else:
-          vals.append(_pg_sql_literal(c, r_idx, duplicate=False))
-      inserts.append(f"INSERT INTO {fq} ({qcols}) VALUES ({', '.join(vals)});")
+    def insert_rows(cols: list[dict[str, Any]]) -> str:
+      if not cols:
+        return " ".join([f"INSERT INTO {fq} DEFAULT VALUES;"] * target_rows)
+      names = ", ".join(_quote_ident(c["name"]) for c in cols)
+      return " ".join(
+        f"INSERT INTO {fq} ({names}) OVERRIDING SYSTEM VALUE VALUES ({', '.join(value(c, i) for c in cols)});"
+        for i in range(target_rows)
+      )
 
+    required_cols = [
+      c for c in visible_cols if c.get("notnull") and c.get("default") is None and not c.get("is_identity")
+    ]
     dirty_check_sql = ""
     if mode == "dirty":
-      checks: list[str] = []
-      for nc in nullable_targets[:4]:
-        checks.append(f"EXISTS (SELECT 1 FROM {fq} WHERE {_quote_ident(nc)} IS NULL)")
-      for dc in dup_targets[:4]:
-        checks.append(
-          f"EXISTS (SELECT 1 FROM {fq} WHERE {_quote_ident(dc)} IS NOT NULL GROUP BY {_quote_ident(dc)} HAVING COUNT(*) > 1)"
-        )
-      if checks:
-        dirty_check_sql = (
-          f"IF NOT ({' OR '.join(checks)}) THEN "
-          f"RAISE EXCEPTION 'SMR_DIRTY_READBACK_UNMET'; END IF;"
-        )
+      checks = [f"EXISTS (SELECT 1 FROM {fq} WHERE {_quote_ident(nc)} IS NULL)" for nc in nullable_targets[:4]] + [
+        f"EXISTS (SELECT 1 FROM {fq} WHERE {q} IS NOT NULL GROUP BY {q} HAVING COUNT(*) > 1)"
+        for q in map(_quote_ident, dup_targets[:4])
+      ]
+      dirty_check_sql = f"IF NOT ({' OR '.join(checks)}) THEN RAISE EXCEPTION 'SMR_DIRTY_READBACK_UNMET'; END IF; "
 
-    block = (
+    # Rows that a base migration inserted are existing rows too.
+    on_failure = (
+      f"INSERT INTO _smr_seed_report VALUES ({key_sql}, 'SKIP_SEED', "
+      "COALESCE(NULLIF(SQLSTATE,'P0001'), left(SQLERRM, 40)), 0); "
+    )
+    if mode == "clean":
+      on_failure = (
+        f"IF b_cnt > 0 THEN INSERT INTO _smr_seed_report VALUES ({key_sql}, 'SEEDED', 'EXISTING_ROWS', 0); "
+        f"ELSE {on_failure}END IF; "
+      )
+    lines.append(
       "DO $smr$ DECLARE b_cnt bigint; a_cnt bigint; BEGIN "
       f"SELECT count(*) INTO b_cnt FROM {fq}; "
-      + " ".join(inserts)
-      + f" SELECT count(*) INTO a_cnt FROM {fq}; "
-      + f"IF (a_cnt - b_cnt) < {target_rows} THEN RAISE EXCEPTION 'SMR_TRIGGER_ROW_MISMATCH'; END IF; "
-      + dirty_check_sql
-      + f" INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SEEDED', 'OK', (a_cnt - b_cnt)::int); "
-      + "EXCEPTION WHEN OTHERS THEN "
-      + f"INSERT INTO _smr_seed_report VALUES ('{esc_key}', 'SKIP_SEED', COALESCE(NULLIF(SQLSTATE,'P0001'), left(SQLERRM, 40)), 0); "
-      + "END $smr$;"
+      # A rule may reject made-up values, so try again with only the mandatory columns and the table's own defaults.
+      f"BEGIN {insert_rows(visible_cols)} EXCEPTION WHEN OTHERS THEN {insert_rows(required_cols)} END; "
+      f"SELECT count(*) INTO a_cnt FROM {fq}; "
+      f"IF (a_cnt - b_cnt) < {target_rows} THEN RAISE EXCEPTION 'SMR_TRIGGER_ROW_MISMATCH'; END IF; "
+      f"{dirty_check_sql}"
+      f"INSERT INTO _smr_seed_report VALUES ({key_sql}, 'SEEDED', 'OK', (a_cnt - b_cnt)::int); "
+      f"EXCEPTION WHEN OTHERS THEN {on_failure}"
+      "END $smr$;"
     )
-    lines.append(block)
 
-  planned = len(tables)
   lines.append(
     "SELECT json_build_object("
     "'status', CASE "
@@ -2261,7 +2345,7 @@ def _pg_build_seed_sql(base_schema: dict[str, Any], mode: str) -> str:
     "WHEN NOT EXISTS (SELECT 1 FROM _smr_seed_report WHERE status <> 'NOT_APPLICABLE') THEN 'NOT_APPLICABLE' "
     "ELSE 'SKIP_SEED' END, "
     "'tested', (SELECT count(*) FROM _smr_seed_report WHERE status = 'SEEDED'), "
-    f"'planned', {planned}, "
+    f"'planned', {len(tables)}, "
     "'skipped_tables', COALESCE((SELECT json_object_agg(tbl, reason) FROM _smr_seed_report WHERE status <> 'SEEDED'), '{}'::json), "
     "'rows', COALESCE((SELECT json_object_agg(tbl, inserted) FROM _smr_seed_report WHERE status = 'SEEDED'), '{}'::json)"
     ");"
@@ -2688,6 +2772,7 @@ def _rehearse_postgres_chain(
           seed_c = json.loads([ln.strip() for ln in s_res["stdout"].splitlines() if ln.strip()][-1])
         except (IndexError, json.JSONDecodeError):
           seed_c = {"status": "SKIP_SEED", "reason": "SEED_PARSE_ERR", "tested": 0, "planned": len(base_schema["tables"]), "skipped_tables": {}}
+        findings.extend(_unseeded_target_findings(root, pr_up_prepared, seed_c.get("skipped_tables") or {}))
         if seed_c.get("status") != "SEEDED":
           scenarios["clean"] = seed_c
           if seed_c.get("status") == "SKIP_SEED":
@@ -2702,7 +2787,13 @@ def _rehearse_postgres_chain(
           if ok_c:
             clean_pr_ok = True
             pr_applied_count = max(pr_applied_count, app_c)
-            scenarios["clean"] = {"status": "PASS", "reason": "OK", "tested": seed_c["tested"], "planned": seed_c["planned"]}
+            scenarios["clean"] = {
+              "status": "PASS",
+              "reason": "OK",
+              "tested": seed_c["tested"],
+              "planned": seed_c["planned"],
+              "skipped_tables": seed_c.get("skipped_tables") or {},
+            }
             if not rolling_deploy_done:
               post_c, _ = query_schema(work_clean, "clean_post")
               if post_c is not None:

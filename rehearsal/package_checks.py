@@ -88,7 +88,7 @@ def _render_directory_service_yaml() -> str:
   return (
     "version: 1\n"
     "name: migration-postgres\n"
-    "packages: [busybox, postgresql-18, postgresql-18-client, su-exec]\n"
+    "packages: [busybox, pgvector-18, postgresql-18, postgresql-18-client, postgresql-18-contrib, su-exec]\n"
     "cmd: [sh, ./migration-postgres.sh]\n"
     "timeout: 90s\n"
     "exports:\n"
@@ -137,7 +137,7 @@ def _render_single_file_postgres(smr_bytes: bytes, pg_sh_text: str) -> tuple[str
   svc_cmd = f"[sh, -eu, -c, {_yaml_double_quote(pg_sh_text)}]"
   inline_service_block = (
     "    - name: migration-postgres\n"
-    "      packages: [busybox, postgresql-18, postgresql-18-client, su-exec]\n"
+    "      packages: [busybox, pgvector-18, postgresql-18, postgresql-18-client, postgresql-18-contrib, su-exec]\n"
     f"      cmd: {svc_cmd}\n"
     "      timeout: 90s\n"
     "      exports:\n"

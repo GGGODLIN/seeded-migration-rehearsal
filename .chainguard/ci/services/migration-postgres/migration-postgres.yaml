@@ -1,6 +1,6 @@
 version: 1
 name: migration-postgres
-packages: [busybox, postgresql-18, postgresql-18-client, su-exec]
+packages: [busybox, pgvector-18, postgresql-18, postgresql-18-client, postgresql-18-contrib, su-exec]
 cmd: [sh, ./migration-postgres.sh]
 timeout: 90s
 exports:

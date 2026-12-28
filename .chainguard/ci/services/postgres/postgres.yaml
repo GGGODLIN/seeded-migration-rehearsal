@@ -1,0 +1,4 @@
+version: 1
+name: postgres
+packages: [busybox]
+cmd: [sh, -c, 'echo ::service-ready::; sleep 600']

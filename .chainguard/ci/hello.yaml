@@ -1,0 +1,7 @@
+version: 1
+checks:
+  hello:
+    environment:
+      packages: [busybox]
+      services: [postgres]
+    cmd: [echo, "existing check still runs"]

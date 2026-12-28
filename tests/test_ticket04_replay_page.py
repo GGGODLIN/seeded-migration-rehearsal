@@ -173,7 +173,7 @@ class TestStaticBundle(unittest.TestCase):
       self.assertIsNone(self.EXTERNAL_RE.search(text), name)
 
   def test_public_files_hold_no_local_paths_or_addresses(self) -> None:
-    self.assertIsNotNone(self.LOCAL_PATH_RE.search("/Users/someone/x"))
+    self.assertIsNotNone(self.LOCAL_PATH_RE.search("/private/someone/x"))
     self.assertIsNotNone(self.LOCAL_PATH_RE.search("someone@mail.test"))
     for path in (*sorted(DOCS_DIR.iterdir()), BUILDER_SCRIPT):
       self.assertFalse(bool(self.LOCAL_PATH_RE.search(path.read_text(encoding="utf-8"))), path.name)

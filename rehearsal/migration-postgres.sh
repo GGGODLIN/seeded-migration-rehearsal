@@ -10,15 +10,20 @@ PGUSER="${PGUSER:-postgres}"
 SMR_PG_LOG="${SMR_PG_LOG:-/var/tmp/smr-postgres-service.log}"
 export PGDATA PGPORT PGUSER
 
-now_s() {
-  date +%s
+# BusyBox date has no sub-second format, and a warm start takes under a second.
+now_ms() {
+  if [ -r /proc/uptime ]; then
+    awk '{ printf "%d", $1 * 1000 }' /proc/uptime
+  else
+    echo $(( $(date +%s) * 1000 ))
+  fi
 }
 
-START_S="$(now_s)"
+START_MS="$(now_ms)"
 log_phase() {
   phase="$1"
   rc="$2"
-  elapsed_ms=$(( ( $(now_s) - START_S ) * 1000 ))
+  elapsed_ms=$(( $(now_ms) - START_MS ))
   printf 'service=postgres phase=%s elapsed_ms=%s rc=%s\n' "$phase" "$elapsed_ms" "$rc"
 }
 

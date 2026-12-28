@@ -628,6 +628,9 @@ def _run_sqlite_cli(
       if ln.strip():
         first_err = _sanitize_text(ln)
         break
+    if m:
+      # sqlite3 counts lines in the file it was fed; report the line in the migration instead.
+      first_err = SQLITE_LINE_RE.sub(f"near line {err_line}", first_err, count=1)
     db_code = "OK" if proc.returncode == 0 else "SQLITE_ERROR"
     _emit_phase(
       "END",

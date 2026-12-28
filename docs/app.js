@@ -1,6 +1,5 @@
 const PR_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/;
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
-const CASE_LABELS = { empty: 'no rows', clean: 'valid rows', dirty: 'NULLs or duplicates' };
 const NOT_RECORDED = 'not recorded';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -69,7 +68,7 @@ const renderRows = (stage, seededRows) => {
   }
   return el('section', { class: 'rows' }, heading,
     el('table', {},
-      el('caption', {}, `${rows.length} rows in ${table ?? 'the table'}`),
+      el('caption', {}, `${rows.length} rows in ${table ?? 'the table'}, written by the tool’s seeder`),
       el('thead', {}, el('tr', {}, columns.map((name) => el('th', { scope: 'col' }, String(name))))),
       el('tbody', {}, rows.filter(Array.isArray).map((row) => el('tr', {}, row.map((cell) => el('td', {}, String(cell))))))));
 };
@@ -99,13 +98,6 @@ const sqlLines = (stage) => {
   return stage.sql.replace(/\n$/, '').split('\n').map((text, i) => ({ kind: 'same', number: i + 1, text }));
 };
 
-const lineNumberNote = ({ message, line }) => {
-  const reported = Number(/near line (\d+)/.exec(message ?? '')?.[1]);
-  return reported === line + 1
-    ? el('p', { class: 'line-note' }, `SQLite says line ${reported} because the rehearsal adds one PRAGMA line above your SQL. In your file it is line ${line}.`)
-    : null;
-};
-
 const renderAnnotation = (stage) => {
   const findings = asObjects(stage.findings);
   const raw = asStrings(stage.annotations);
@@ -113,7 +105,6 @@ const renderAnnotation = (stage) => {
   return el('div', { class: 'annotation' },
     findings.map((finding) => el('div', {},
       el('p', { class: 'annotation-message' }, shown(finding.message)),
-      lineNumberNote(finding),
       finding.fix ? el('p', { class: 'fix' }, el('strong', {}, 'How to fix it: '), finding.fix) : null)),
     raw.length > 0 ? el('p', { class: 'raw-label' }, 'Annotation the Check prints') : null,
     raw.map((line) => el('pre', { 'data-raw': 'annotation' }, line)));
@@ -140,7 +131,7 @@ const renderSql = (stage) => {
 
 const renderFacts = (stage) => {
   const cases = Object.entries(asObject(stage.scenarios)).map(([name, result]) => [
-    `Case: ${name}${CASE_LABELS[name] ? ` (${CASE_LABELS[name]})` : ''}`, shown(asObject(result).status),
+    `Case: ${name}`, shown(asObject(result).status),
   ]);
   const receipt = isObject(stage.receipt) ? stage.receipt : null;
   const skipped = receipt?.skipped_checks;

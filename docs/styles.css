@@ -200,7 +200,6 @@ th, td { padding: .5rem .5rem .5rem 0; border-bottom: 1px solid var(--rule); tex
 
 .annotation pre { font-size: .8125rem; }
 
-.line-note { font-size: .875rem; }
 
 .facts dl {
   display: grid;

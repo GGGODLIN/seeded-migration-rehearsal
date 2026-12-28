@@ -186,6 +186,8 @@ class TestTicket02ConcreteCapabilities(unittest.TestCase):
       self.assertTrue(errs, f"Expected ::error annotation in stdout:\n{proc.stdout}")
       self.assertIn("file=db/migrations/002_add_status.sql,line=6::", errs[0])
       self.assertIn("clean", errs[0].lower())
+      # The database's own wording must name the same line as the annotation, not the line in the fed file.
+      self.assertIn("near line 6:", errs[0])
 
       # Fix the SQL with a valid default and verify identical scenario now passes (and down did not execute on up).
       fixed_dbmate_sql = bad_dbmate_sql.replace(

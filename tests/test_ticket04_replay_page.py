@@ -179,11 +179,6 @@ class TestStaticBundle(unittest.TestCase):
       self.assertFalse(bool(self.LOCAL_PATH_RE.search(path.read_text(encoding="utf-8"))), path.name)
 
 
-class _QuietHandler(http.server.SimpleHTTPRequestHandler):
-  def log_message(self, *args: object) -> None:
-    pass
-
-
 def _launch_chromium(pw):
   """Use the matching browser, else any cached headless shell, else installed Chrome."""
   attempts = [{}]
@@ -209,7 +204,7 @@ class TestRenderedPage(unittest.TestCase):
     if cls.browser is None:
       raise unittest.SkipTest("no Chromium build could be launched")
     cls.addClassCleanup(cls.browser.close)
-    handler = functools.partial(_QuietHandler, directory=str(DOCS_DIR))
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(DOCS_DIR))
     cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=cls.server.serve_forever, daemon=True).start()
     cls.addClassCleanup(cls.server.server_close)
@@ -418,14 +413,6 @@ class TestRenderedPage(unittest.TestCase):
         self.show(page, index)
         overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
         self.assertEqual(overflow, 0, f"width={width} stage={index}")
-
-
-class TestEarlierTicketsStayGreen(unittest.TestCase):
-  def test_ticket_02_and_03_suites_pass(self) -> None:
-    for name in ("test_ticket02_core.py", "test_ticket03_postgres_and_packager.py"):
-      with self.subTest(suite=name):
-        proc = subprocess.run([sys.executable, str(REPO_ROOT / "tests" / name)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
 
 
 if __name__ == "__main__":

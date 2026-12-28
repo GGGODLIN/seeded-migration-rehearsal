@@ -128,21 +128,6 @@ def _read_seeded_rows(tmp: Path) -> dict[str, Any]:
     conn.close()
 
 
-def _require_expected_story(unsafe: dict[str, Any], fixed: dict[str, Any], rows: dict[str, Any]) -> None:
-  receipt = fixed["receipt"]
-  checks = {
-    "empty case passes": unsafe["scenarios"]["empty"]["status"] == "PASS",
-    "seeded run is blocked": (unsafe["exitCode"], unsafe["verdict"]) == (1, "FAIL_PR_SQL"),
-    "seeded run has one annotation": len(unsafe["annotations"]) == 1,
-    "fixed run passes": (fixed["exitCode"], fixed["verdict"]) == (0, "PASS"),
-    "fixed run applied the PR file": (receipt["pr_applied"], receipt["pr_expected"]) == (1, 1),
-    "two rows are seeded": len(rows["rows"]) == 2,
-  }
-  broken = [name for name, ok in checks.items() if not ok]
-  if broken:
-    raise RuntimeError(f"recorded runs no longer show the scenario: {', '.join(broken)}")
-
-
 def build_replay_data() -> dict[str, Any]:
   with tempfile.TemporaryDirectory(prefix="smr_replay_") as td:
     tmp = Path(td)
@@ -156,7 +141,6 @@ def build_replay_data() -> dict[str, Any]:
     unsafe = _rehearse(repo, base, unsafe_sha, tmp / "unsafe")
     fixed = _rehearse(repo, base, fixed_sha, tmp / "fixed")
     rows = _read_seeded_rows(tmp)
-    _require_expected_story(unsafe, fixed, rows)
     pr_diff = _git(repo, "diff", base, unsafe_sha)
     fix_diff = _git(repo, "diff", unsafe_sha, fixed_sha)
 

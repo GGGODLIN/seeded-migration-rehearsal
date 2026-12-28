@@ -376,6 +376,31 @@ class TestTicket03DualPackagerAndCoordination(unittest.TestCase):
       self.assertEqual(run_sf.returncode, 1, run_sf.stdout + run_sf.stderr)
       self.assertEqual(_extract_receipt(run_sf.stdout)["verdict"], "FAIL_PR_SQL")
 
+  def test_service_that_cannot_start_says_the_migration_is_not_at_fault(self) -> None:
+    # When a service exits before it is ready, the platform never runs smr.py, so the script must explain itself.
+    ok, bad = "#!/bin/sh\nexit 0\n", "#!/bin/sh\nexit 1\n"
+    for phase, stubs in (
+      ("initdb", {"initdb": bad, "postgres": ok, "psql": bad}),
+      ("exit", {"initdb": ok, "postgres": bad, "psql": bad}),
+    ):
+      with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for name, body in stubs.items():
+          (tmp / name).write_text(body, encoding="utf-8")
+          (tmp / name).chmod(0o755)
+        proc = subprocess.run(
+          ["sh", str(PG_SERVICE_SCRIPT)], capture_output=True, text=True, timeout=20,
+          env={"PATH": f"{tmp}:/usr/bin:/bin", "PGDATA": str(tmp / "data"), "SMR_PG_LOG": str(tmp / "pg.log")},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, rf"service=postgres phase={phase} elapsed_ms=\d+ rc=1")
+        self.assertNotIn("::service-ready::", proc.stdout)
+        summary = proc.stdout.split("::sandbox-summary::\n", 1)[-1].split("::end-sandbox-summary::")[0]
+        self.assertIn("ERROR_SERVICE", summary)
+        self.assertIn("No migration ran", summary)
+        self.assertIn("::error::ERROR_SERVICE", proc.stdout)
+        self.assertNotIn("FAIL_PR_SQL", proc.stdout)
+
   def test_single_file_sibling_planners_coordinate_without_contradictory_skip_no_sql(self) -> None:
     with tempfile.TemporaryDirectory() as td:
       tmp = Path(td)
